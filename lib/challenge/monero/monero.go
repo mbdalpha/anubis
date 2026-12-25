@@ -37,7 +37,7 @@ var (
 	ErrForgedHash    = errors.New("monero: the hash does not match the work")
 	errNoJob         = errors.New("monero: the pool has no current job")
 	errCacheNotReady = errors.New("monero: the RandomX cache for this job is still being built")
-	errSlotsUsed     = errors.New("monero: every nonce range of this job is taken")
+	errSlotsUsed     = errors.New("monero: no free nonce range in the pool's current job")
 )
 
 const (
@@ -131,11 +131,16 @@ func (i *Impl) pool(cfg *config.Monero) *pool {
 
 // claimSlot hands out the next nonce range of job: a copy of its blob with
 // the nonce's upper 16 bits set, or only bit 16 to 23 when the pool reserves
-// the top byte. The visitor searches the lower 16 bits.
+// the top byte. The visitor searches the lower 16 bits. Only the pool's
+// current job hands out ranges, so a request that read an older job can't
+// restart the count of the current one.
 func (p *pool) claimSlot(job stratum.Job) ([]byte, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if current, ok := p.client.Current(); !ok || current.ID != job.ID {
+		return nil, false
+	}
 	if job.ID != p.slotJob {
 		p.slotJob = job.ID
 		p.nextSlot = 0

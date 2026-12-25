@@ -437,6 +437,49 @@ func TestImpl(t *testing.T) {
 	})
 }
 
+// A request can read the current job, then lose the CPU while the pool sends
+// a newer one and other visitors claim ranges in it. Its late claim must not
+// make the newer job hand out a range twice.
+func TestClaimSlotWithStaleJob(t *testing.T) {
+	v, _ := newFakeVerifier(t, 2, 2, 16)
+	impl := newImpl(t.Context(), v)
+	pool := stratumtest.New(t)
+	p := impl.pool(&config.Monero{Pool: pool.Addr(), Wallet: testWalletPrefix})
+	conn := pool.Accept(t)
+	conn.Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+
+	current := func(id string) stratum.Job {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if job, ok := p.client.Current(); ok && job.ID == id {
+				return job
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("job %s never became current", id)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	stale := current("1")
+	conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.HardTarget))
+	fresh := current("2")
+
+	first, ok := p.claimSlot(fresh)
+	if !ok {
+		t.Fatal("no range for the current job")
+	}
+	p.claimSlot(stale)
+	second, ok := p.claimSlot(fresh)
+	if !ok {
+		t.Fatal("no second range for the current job")
+	}
+	if string(first) == string(second) {
+		t.Error("the current job handed out the same nonce range twice")
+	}
+}
+
 func TestIssueWithoutConfig(t *testing.T) {
 	impl := newTestImpl(t)
 	_, err := impl.Issue(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), slog.New(slog.DiscardHandler), &chall.IssueInput{
