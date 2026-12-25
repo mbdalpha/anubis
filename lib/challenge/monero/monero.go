@@ -35,6 +35,7 @@ var (
 	ErrWrongSlot     = errors.New("monero: the nonce is outside the range this visitor was given")
 	ErrLowDifficulty = errors.New("monero: the share is below the difficulty")
 	ErrForgedHash    = errors.New("monero: the hash does not match the work")
+	ErrWrongRule     = errors.New("monero: this challenge was issued for another part of the site")
 	errNoJob         = errors.New("monero: the pool has no current job")
 	errCacheNotReady = errors.New("monero: the RandomX cache for this job is still being built")
 	errSlotsUsed     = errors.New("monero: no free nonce range in the pool's current job")
@@ -262,6 +263,10 @@ func (i *Impl) Validate(r *http.Request, lg *slog.Logger, in *chall.ValidateInpu
 	}
 	if in.Monero == nil {
 		return chall.NewError("validate", "monero is not configured", ErrNotConfigured)
+	}
+	// A proof only counts for the rule that issued its challenge.
+	if in.Challenge.PolicyRuleHash != in.Rule.Hash() {
+		return failed(ErrWrongRule)
 	}
 
 	switch r.FormValue("proof") {

@@ -3,7 +3,6 @@ package monero_test
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -168,21 +167,4 @@ func TestBrowser(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("the agreeing visitor's share never reached the pool")
 	}
-}
-
-func waitForMiningOffer(t *testing.T, url string) {
-	t.Helper()
-	deadline := time.Now().Add(time.Minute)
-	for time.Now().Before(deadline) {
-		resp, err := http.Get(url)
-		if err == nil {
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if strings.Contains(string(body), `id="monero-agree"`) {
-				return
-			}
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	t.Fatal("the server never offered mining")
 }

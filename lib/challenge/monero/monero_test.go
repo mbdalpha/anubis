@@ -105,6 +105,7 @@ func (h *harness) issue() issued {
 
 	c := challengetest.New(h.t)
 	c.Method = config.MoneroAlgorithm
+	c.PolicyRuleHash = rule().Hash()
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
