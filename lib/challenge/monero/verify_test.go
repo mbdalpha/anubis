@@ -2,8 +2,11 @@ package monero
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -98,13 +101,91 @@ func TestVerifierRealShare(t *testing.T) {
 	})
 }
 
+// fakeCaches stands in for RandomX caches so that tests can build many without
+// allocating gigabytes. A cache counts as allocated from the start of its build
+// until it is closed.
+type fakeCaches struct {
+	gate      chan struct{} // when set, a build waits until it is closed
+	buildTime time.Duration // each build takes at least this long
+	holdHash  chan struct{} // when set, a hash waits until it is closed
+	started   chan [32]byte // the seed of every build, when it starts
+	hashing   chan struct{} // a value for every hash, when it starts
+
+	mu      sync.Mutex
+	live    int
+	maxLive int
+	built   [][32]byte
+	spans   []span
+}
+
+type span struct{ start, end time.Time }
+
+func newFakeVerifier(t *testing.T, maxSeeds int) (*verifier, *fakeCaches) {
+	t.Helper()
+	f := &fakeCaches{started: make(chan [32]byte, 1024), hashing: make(chan struct{}, 1024)}
+	v := newVerifier(maxSeeds, 2)
+	v.newCache = f.build
+	t.Cleanup(v.close)
+	return v, f
+}
+
+func (f *fakeCaches) build(seed [32]byte) (rxCache, error) {
+	start := time.Now()
+	f.mu.Lock()
+	f.live++
+	f.maxLive = max(f.maxLive, f.live)
+	f.built = append(f.built, seed)
+	f.mu.Unlock()
+
+	f.started <- seed
+	if f.gate != nil {
+		<-f.gate
+	}
+	time.Sleep(f.buildTime)
+
+	f.mu.Lock()
+	f.spans = append(f.spans, span{start, time.Now()})
+	f.mu.Unlock()
+	return &fakeCache{f: f, seed: seed}, nil
+}
+
+func (f *fakeCaches) report() (built [][32]byte, maxLive int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.built), f.maxLive
+}
+
+type fakeCache struct {
+	f    *fakeCaches
+	seed [32]byte
+}
+
+func (c *fakeCache) hash(input []byte) ([32]byte, error) {
+	c.f.hashing <- struct{}{}
+	if c.f.holdHash != nil {
+		<-c.f.holdHash
+	}
+	return sha256.Sum256(append(c.seed[:], input...)), nil
+}
+
+func (c *fakeCache) close() {
+	c.f.mu.Lock()
+	c.f.live--
+	c.f.mu.Unlock()
+}
+
+func seedN(n int) (seed [32]byte) {
+	binary.LittleEndian.PutUint64(seed[:], uint64(n))
+	return seed
+}
+
 func TestVerifierKeepsTwoSeeds(t *testing.T) {
-	v := newTestVerifier(t, 2, 1)
+	v, _ := newFakeVerifier(t, 2)
 	seeds := [][32]byte{{1}, {2}, {3}}
 
 	v.prepare(seeds[0])
-	v.prepare(seeds[1])
 	waitReady(t, v, seeds[0])
+	v.prepare(seeds[1])
 	waitReady(t, v, seeds[1])
 
 	v.prepare(seeds[1]) // already there, no rebuild and no eviction
@@ -126,6 +207,96 @@ func TestVerifierKeepsTwoSeeds(t *testing.T) {
 			t.Errorf("seed %x: %v", seed[:1], err)
 		}
 	}
+}
+
+// A pool can send a new seed with every job. The verifier must still hold at
+// most maxSeeds caches, build only the newest seed it was asked for, and leave
+// the CPU mostly idle.
+func TestVerifierSeedFlood(t *testing.T) {
+	t.Run("skipped seeds are never built", func(t *testing.T) {
+		v, f := newFakeVerifier(t, 2)
+		f.gate = make(chan struct{})
+
+		v.prepare(seedN(0))
+		<-f.started
+		for i := 1; i <= 100; i++ {
+			v.prepare(seedN(i))
+		}
+		close(f.gate)
+		waitReady(t, v, seedN(100))
+
+		built, maxLive := f.report()
+		if want := [][32]byte{seedN(0), seedN(100)}; !slices.Equal(built, want) {
+			t.Errorf("built %d caches, want 2: the first seed and the newest", len(built))
+		}
+		if maxLive > 2 {
+			t.Errorf("%d caches were allocated at once, want at most 2", maxLive)
+		}
+		for i := 1; i < 100; i++ {
+			if v.ready(seedN(i)) {
+				t.Errorf("seed %d is ready but was superseded", i)
+			}
+		}
+	})
+
+	t.Run("an evicted cache is freed before the next build", func(t *testing.T) {
+		v, f := newFakeVerifier(t, 2)
+		v.prepare(seedN(1))
+		waitReady(t, v, seedN(1))
+		v.prepare(seedN(2))
+		waitReady(t, v, seedN(2))
+		<-f.started
+		<-f.started
+
+		// A slow hash holds seed 1, the cache to evict next.
+		f.holdHash = make(chan struct{})
+		hashed := make(chan error, 1)
+		go func() {
+			_, err := v.hash(t.Context(), seedN(1), nil)
+			hashed <- err
+		}()
+		<-f.hashing
+
+		v.prepare(seedN(3))
+		select {
+		case <-f.started:
+			t.Error("seed 3 started building while seed 1 was still allocated")
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		close(f.holdHash)
+		if err := <-hashed; err != nil {
+			t.Fatalf("the hash that held seed 1 failed: %v", err)
+		}
+		waitReady(t, v, seedN(3))
+
+		if _, maxLive := f.report(); maxLive > 2 {
+			t.Errorf("%d caches were allocated at once, want at most 2", maxLive)
+		}
+		if v.ready(seedN(1)) || !v.ready(seedN(2)) {
+			t.Error("want seed 1 evicted and seed 2 kept")
+		}
+	})
+
+	t.Run("builds leave the CPU idle nine tenths of the time", func(t *testing.T) {
+		v, f := newFakeVerifier(t, 2)
+		f.buildTime = 20 * time.Millisecond
+
+		for i := range 3 {
+			v.prepare(seedN(i))
+			waitReady(t, v, seedN(i))
+		}
+
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for i := 1; i < len(f.spans); i++ {
+			prev, next := f.spans[i-1], f.spans[i]
+			took, gap := prev.end.Sub(prev.start), next.start.Sub(prev.end)
+			if gap < 9*took {
+				t.Errorf("build %d started %v after a build that took %v, want at least nine times as long", i, gap, took)
+			}
+		}
+	})
 }
 
 func TestVerifierBoundsConcurrency(t *testing.T) {
