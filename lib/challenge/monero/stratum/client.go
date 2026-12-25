@@ -83,10 +83,9 @@ type Client struct {
 	queue chan submission
 }
 
-// submission is a share for the job with ID jobID, whose work input is: the
-// hashing blob with the nonce filled in, under seed.
+// submission is a share. input is the hashing blob it was mined on, with the
+// nonce filled in, under seed.
 type submission struct {
-	jobID string
 	seed  [32]byte
 	input []byte
 	hash  [32]byte
@@ -141,7 +140,7 @@ func (c *Client) Submit(seed [32]byte, input []byte, hash [32]byte) error {
 		return ErrStaleJob
 	}
 	select {
-	case c.queue <- submission{jobID: c.job.ID, seed: seed, input: slices.Clone(input), hash: hash}:
+	case c.queue <- submission{seed: seed, input: slices.Clone(input), hash: hash}:
 		return nil
 	default:
 		return ErrQueueFull
@@ -408,12 +407,13 @@ func (c *Client) write(ctx context.Context, cancel context.CancelFunc, s *conn, 
 				return
 			}
 		case sub := <-queue:
-			if job, ok := c.Current(); !ok || job.ID != sub.jobID || !job.Carries(sub.seed, sub.input) {
+			job, ok := c.Current()
+			if !ok || !job.Carries(sub.seed, sub.input) {
 				continue
 			}
 			if _, err := s.call("submit", map[string]string{
 				"id":     session,
-				"job_id": sub.jobID,
+				"job_id": job.ID,
 				"nonce":  hex.EncodeToString(sub.input[NonceOffset:NonceEnd]),
 				"result": hex.EncodeToString(sub.hash[:]),
 			}); err != nil {
