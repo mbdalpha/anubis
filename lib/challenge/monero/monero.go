@@ -30,16 +30,18 @@ import (
 //go:generate go tool github.com/a-h/templ/cmd/templ generate --log-level=error
 
 var (
-	ErrNotConfigured = errors.New("monero: the policy has no monero block")
-	ErrNoAssignment  = errors.New("monero: no mining work was issued for this challenge")
-	ErrWrongSlot     = errors.New("monero: the nonce is outside the range this visitor was given")
-	ErrLowDifficulty = errors.New("monero: the share is below the difficulty")
-	ErrForgedHash    = errors.New("monero: the hash does not match the work")
-	ErrWrongRule     = errors.New("monero: this challenge was issued for another part of the site")
-	errNoJob         = errors.New("monero: the pool has no current job")
-	errCacheNotReady = errors.New("monero: the RandomX cache for this job is still being built")
-	errSlotsUsed     = errors.New("monero: no free nonce range in the pool's current job")
-	errFramed        = errors.New("monero: the browser is loading the page into a frame")
+	ErrNotConfigured    = errors.New("monero: the policy has no monero block")
+	ErrNoAssignment     = errors.New("monero: no mining work was issued for this challenge")
+	ErrWrongSlot        = errors.New("monero: the nonce is outside the range this visitor was given")
+	ErrLowDifficulty    = errors.New("monero: the share is below the difficulty")
+	ErrForgedHash       = errors.New("monero: the hash does not match the work")
+	ErrWrongRule        = errors.New("monero: this challenge was issued for another part of the site")
+	errNoJob            = errors.New("monero: the pool has no current job")
+	errCacheNotReady    = errors.New("monero: the RandomX cache for this job is still being built")
+	errSlotsUsed        = errors.New("monero: no free nonce range in the pool's current template")
+	errStaleWork        = errors.New("monero: the timestamp in the pool's current template is too far from the server's clock")
+	errTooManyTemplates = errors.New("monero: too many recent templates to count nonce ranges for")
+	errFramed           = errors.New("monero: the browser is loading the page into a frame")
 )
 
 const (
@@ -71,26 +73,28 @@ func Start(cfg *config.Monero) {
 	impl.pool(cfg)
 }
 
-// Impl owns every pool session and the RandomX verifier for the process.
-// Pool settings arrive with each request, so several Servers in one process
-// with the same pool share one session, and Servers with different pools
-// don't interfere.
+// Impl owns every pool session, the nonce ranges and the RandomX verifier for
+// the process. Pool settings arrive with each request, so several Servers in
+// one process with the same pool share one session, and Servers with
+// different pools don't interfere.
 type Impl struct {
 	// ctx bounds the pool sessions. It never ends outside of tests.
 	ctx      context.Context
 	verifier *verifier
+	ranges   *ranges
 	sha256   *proofofwork.Impl
 
 	mu    sync.Mutex
-	pools map[poolKey]*pool
+	pools map[poolKey]*stratum.Client
 }
 
 func newImpl(ctx context.Context, v *verifier) *Impl {
 	return &Impl{
 		ctx:      ctx,
 		verifier: v,
+		ranges:   newRanges(),
 		sha256:   &proofofwork.Impl{Algorithm: config.MoneroAlgorithm + "-sha256"},
-		pools:    map[poolKey]*pool{},
+		pools:    map[poolKey]*stratum.Client{},
 	}
 }
 
@@ -100,15 +104,7 @@ type poolKey struct {
 	tls                    bool
 }
 
-type pool struct {
-	client *stratum.Client
-
-	mu       sync.Mutex
-	slotJob  string
-	nextSlot int
-}
-
-func (i *Impl) pool(cfg *config.Monero) *pool {
+func (i *Impl) pool(cfg *config.Monero) *stratum.Client {
 	key := poolKey{addr: cfg.Pool, wallet: cfg.Wallet, password: cfg.Password, tls: cfg.TLS}
 
 	i.mu.Lock()
@@ -118,51 +114,17 @@ func (i *Impl) pool(cfg *config.Monero) *pool {
 		return p
 	}
 
-	p := &pool{client: stratum.New(stratum.Config{
+	p := stratum.New(stratum.Config{
 		Addr:     cfg.Pool,
 		TLS:      cfg.TLS,
 		Login:    cfg.Wallet,
 		Password: cfg.Password,
 		Agent:    "anubis/" + anubis.Version,
 		OnJob:    func(job stratum.Job) { i.verifier.prepare(job.SeedHash) },
-	}, slog.With("subsystem", "anubis", "challenge", config.MoneroAlgorithm))}
-	go p.client.Run(i.ctx)
+	}, slog.With("subsystem", "anubis", "challenge", config.MoneroAlgorithm))
+	go p.Run(i.ctx)
 	i.pools[key] = p
 	return p
-}
-
-// claimSlot hands out the next nonce range of job: a copy of its blob with
-// the nonce's upper 16 bits set, or only bit 16 to 23 when the pool reserves
-// the top byte. The visitor searches the lower 16 bits. Only the pool's
-// current job hands out ranges, so a request that read an older job can't
-// restart the count of the current one.
-func (p *pool) claimSlot(job stratum.Job) ([]byte, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if current, ok := p.client.Current(); !ok || current.ID != job.ID {
-		return nil, false
-	}
-	if job.ID != p.slotJob {
-		p.slotJob = job.ID
-		p.nextSlot = 0
-	}
-	limit := 1 << 16
-	if job.Nicehash {
-		limit = 1 << 8
-	}
-	if p.nextSlot >= limit {
-		return nil, false
-	}
-	slot := p.nextSlot
-	p.nextSlot++
-
-	blob := slices.Clone(job.Blob)
-	blob[stratum.NonceOffset+2] = byte(slot)
-	if !job.Nicehash {
-		blob[stratum.NonceOffset+3] = byte(slot >> 8)
-	}
-	return blob, true
 }
 
 // assignment is the work handed to one visitor, stored under the challenge
@@ -233,18 +195,16 @@ func (i *Impl) assign(r *http.Request, in *chall.IssueInput) (miningWork, error)
 		return miningWork{}, errFramed
 	}
 
-	p := i.pool(in.Monero)
-
-	job, ok := p.client.Current()
+	job, ok := i.pool(in.Monero).Current()
 	if !ok {
 		return miningWork{}, errNoJob
 	}
 	if !i.verifier.ready(job.SeedHash) {
 		return miningWork{}, errCacheNotReady
 	}
-	blob, ok := p.claimSlot(job)
-	if !ok {
-		return miningWork{}, errSlotsUsed
+	blob, err := i.ranges.claim(job, time.Now())
+	if err != nil {
+		return miningWork{}, err
 	}
 
 	a := assignment{
@@ -352,7 +312,7 @@ func (i *Impl) validateShare(r *http.Request, lg *slog.Logger, in *chall.Validat
 
 	if meetsTarget(got, a.Target) {
 		// A stale job still lets the visitor in, the share just isn't sent.
-		err := i.pool(in.Monero).client.Submit(a.Seed, input, got)
+		err := i.pool(in.Monero).Submit(a.Seed, input, got)
 		lg.DebugContext(ctx, "share meets the pool target", "work", workID(a.Seed, a.Blob), "submitErr", err)
 	}
 

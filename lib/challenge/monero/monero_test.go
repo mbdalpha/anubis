@@ -76,11 +76,11 @@ func newPoolHarness(t *testing.T, impl *Impl, cfg config.Monero, job stratumtest
 		lg:    slog.New(slog.DiscardHandler),
 	}
 
-	p := impl.pool(h.cfg)
+	client := h.client()
 	h.conn = pool.Accept(t)
 	h.conn.Login(t, job, extensions...)
 	h.waitFor("the job to be ready to hand out", func() bool {
-		cur, ok := p.client.Current()
+		cur, ok := client.Current()
 		return ok && cur.ID == job.JobID && impl.verifier.ready(cur.SeedHash)
 	})
 	return h
@@ -95,6 +95,10 @@ func (h *harness) waitFor(what string, cond func() bool) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func (h *harness) client() *stratum.Client {
+	return h.impl.pool(h.cfg)
 }
 
 func (h *harness) logger() *slog.Logger {
@@ -285,7 +289,7 @@ func TestImpl(t *testing.T) {
 		next.Blob = stratumtest.Blob(0xab)
 		h.conn.Notify(t, next)
 		h.waitFor("job 2", func() bool {
-			cur, ok := impl.pool(h.cfg).client.Current()
+			cur, ok := h.client().Current()
 			return ok && cur.ID == "2"
 		})
 
@@ -302,7 +306,7 @@ func TestImpl(t *testing.T) {
 
 		h.conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.EasyTarget))
 		h.waitFor("job 2", func() bool {
-			cur, ok := impl.pool(h.cfg).client.Current()
+			cur, ok := h.client().Current()
 			return ok && cur.ID == "2"
 		})
 
@@ -328,7 +332,7 @@ func TestImpl(t *testing.T) {
 		h.conn = h.pool.Accept(t)
 		h.conn.Login(t, other)
 		h.waitFor("the new session's job", func() bool {
-			cur, ok := impl.pool(h.cfg).client.Current()
+			cur, ok := h.client().Current()
 			return ok && hex.EncodeToString(cur.Blob) == other.Blob
 		})
 
@@ -427,7 +431,11 @@ func TestImpl(t *testing.T) {
 	})
 
 	t.Run("all nonce ranges taken means the standard check", func(t *testing.T) {
-		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget), "nicehash")
+		// The subtests share impl and so its ranges. This template is
+		// nobody else's.
+		job := stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget)
+		job.Blob = stratumtest.Blob(0xac)
+		h := newHarness(t, impl, job, "nicehash")
 
 		blobs := map[string]bool{}
 		for range 256 {
@@ -448,14 +456,25 @@ func TestImpl(t *testing.T) {
 			t.Error("issued a 257th nicehash range")
 		}
 
-		// A new job brings new ranges.
-		h.conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.HardTarget))
+		// The same template under a new job ID brings no new ranges. A new
+		// template does.
+		job.JobID = "2"
+		h.conn.Notify(t, job)
 		h.waitFor("job 2", func() bool {
-			cur, ok := impl.pool(h.cfg).client.Current()
+			cur, ok := h.client().Current()
 			return ok && cur.ID == "2"
 		})
+		if got := h.issue(); got.data.Mining != nil {
+			t.Error("the template got new ranges under a new job ID")
+		}
+		job.JobID, job.Blob = "3", stratumtest.Blob(0xad)
+		h.conn.Notify(t, job)
+		h.waitFor("job 3", func() bool {
+			cur, ok := h.client().Current()
+			return ok && cur.ID == "3"
+		})
 		if got := h.issue(); got.data.Mining == nil {
-			t.Error("no mining work after a new job")
+			t.Error("no mining work for a new template")
 		}
 	})
 
@@ -534,46 +553,76 @@ func TestImpl(t *testing.T) {
 	})
 }
 
-// A request can read the current job, then lose the CPU while the pool sends
-// a newer one and other visitors claim ranges in it. Its late claim must not
-// make the newer job hand out a range twice.
-func TestClaimSlotWithStaleJob(t *testing.T) {
-	v, _ := newFakeVerifier(t, 2, 2, 16)
-	impl := newImpl(t.Context(), v)
-	pool := stratumtest.New(t)
-	p := impl.pool(&config.Monero{Pool: pool.Addr(), Wallet: testWalletPrefix})
-	conn := pool.Accept(t)
-	conn.Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
-
-	current := func(id string) stratum.Job {
+// A pool decides its job IDs and when to send which template. Whatever it
+// does, two challenges never get the same hashing input, so a share that
+// passed one challenge can't pass another.
+func TestWorkIsNeverHandedOutTwice(t *testing.T) {
+	impl := newTestImpl(t)
+	template := func(id string) stratumtest.Job { return stratumtest.NewJob(id, 0xaa, stratumtest.HardTarget) }
+	other := func(id string) stratumtest.Job {
+		job := template(id)
+		job.Blob = stratumtest.Blob(0xab)
+		return job
+	}
+	waitForJob := func(h *harness, id string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			if job, ok := p.client.Current(); ok && job.ID == id {
-				return job
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("job %s never became current", id)
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		h.waitFor("job "+id, func() bool {
+			cur, ok := h.client().Current()
+			return ok && cur.ID == id
+		})
 	}
 
-	stale := current("1")
-	conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.HardTarget))
-	fresh := current("2")
+	for _, tt := range []struct {
+		name string
+		// then changes the pool's state after the first challenge and returns
+		// the site that issues the second.
+		then func(t *testing.T, h *harness) *harness
+	}{
+		{"the pool goes back to an earlier template under a new job ID", func(t *testing.T, h *harness) *harness {
+			h.conn.Notify(t, other("2"))
+			waitForJob(h, "2")
+			h.conn.Notify(t, template("3"))
+			waitForJob(h, "3")
+			return h
+		}},
+		{"the pool sends the template again after a reconnect", func(t *testing.T, h *harness) *harness {
+			h.conn.Close()
+			h.conn = h.pool.Accept(t)
+			h.conn.Login(t, template("7"))
+			waitForJob(h, "7")
+			return h
+		}},
+		{"another pool session gets the same template", func(t *testing.T, h *harness) *harness {
+			twin := &harness{t: t, impl: impl, pool: h.pool, store: h.store, cfg: &config.Monero{
+				Pool: h.cfg.Pool, Wallet: h.cfg.Wallet, Password: "another-worker", FallbackDifficulty: h.cfg.FallbackDifficulty,
+			}}
+			twin.client()
+			twin.conn = h.pool.Accept(t)
+			twin.conn.Login(t, template("1"))
+			waitForJob(twin, "1")
+			return twin
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t, impl, template("1"))
+			first := h.issue()
+			site := tt.then(t, h)
+			second := site.issue()
+			if second.data.Mining == nil {
+				t.Fatal("no mining work for the second challenge")
+			}
+			if first.data.Mining.Blob == second.data.Mining.Blob {
+				t.Error("two challenges got the same work")
+			}
 
-	first, ok := p.claimSlot(fresh)
-	if !ok {
-		t.Fatal("no range for the current job")
-	}
-	p.claimSlot(stale)
-	second, ok := p.claimSlot(fresh)
-	if !ok {
-		t.Fatal("no second range for the current job")
-	}
-	if string(first) == string(second) {
-		t.Error("the current job handed out the same nonce range twice")
+			nonce, hash := h.mine(first.data.Mining, true)
+			if err := h.validate(first.challenge, shareForm(nonce, hash)); err != nil {
+				t.Fatal(err)
+			}
+			if err := site.validate(second.challenge, shareForm(nonce, hash)); err == nil {
+				t.Error("the first challenge's share passed the second challenge")
+			}
+		})
 	}
 }
 

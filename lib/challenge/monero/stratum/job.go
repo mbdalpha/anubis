@@ -72,7 +72,7 @@ func (w wireJob) parse(nicehash bool) (Job, error) {
 	if err != nil || len(blob) < NonceEnd || len(blob) > maxBlobSize {
 		return Job{}, fmt.Errorf("%w: blob of %d hex characters", ErrInvalidJob, len(w.Blob))
 	}
-	if off, err := nonceOffset(blob); err != nil || off != NonceOffset {
+	if _, off, err := header(blob); err != nil || off != NonceOffset {
 		return Job{}, fmt.Errorf("%w: nonce is not at offset %d", ErrInvalidJob, NonceOffset)
 	}
 
@@ -97,18 +97,30 @@ func (w wireJob) parse(nicehash bool) (Job, error) {
 	return job, nil
 }
 
-// nonceOffset walks the block header: major and minor version and timestamp
-// as varints, then the 32-byte previous block hash.
-func nonceOffset(blob []byte) (int, error) {
+// Timestamp is the block timestamp in the job's blob, in Unix seconds. It is
+// part of the work: a pool can't change it without changing what is hashed.
+func (j Job) Timestamp() uint64 {
+	ts, _, err := header(j.Blob)
+	if err != nil {
+		return 0
+	}
+	return ts
+}
+
+// header walks the block header at the start of a hashing blob: major and
+// minor version and timestamp as varints, then the 32-byte previous block
+// hash. It returns the timestamp and where the nonce starts.
+func header(blob []byte) (timestamp uint64, nonce int, err error) {
 	off := 0
 	for range 3 {
-		_, n := binary.Uvarint(blob[off:])
+		v, n := binary.Uvarint(blob[off:])
 		if n <= 0 {
-			return 0, errors.New("bad varint")
+			return 0, 0, errors.New("bad varint")
 		}
+		timestamp = v
 		off += n
 	}
-	return off + 32, nil
+	return timestamp, off + 32, nil
 }
 
 // parseTarget reads the pool's share target. Four bytes are the compact form

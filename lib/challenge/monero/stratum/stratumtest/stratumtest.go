@@ -5,6 +5,7 @@ package stratumtest
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,14 +33,23 @@ const EasyTarget = "ffffffff"
 // HardTarget makes no hash a valid share in practice.
 const HardTarget = "01000000"
 
+// Now is the timestamp in every blob that Blob returns: when the test binary
+// started, so that blobs with the same fill are the same work.
+var Now = time.Now().Truncate(time.Second)
+
 // Blob returns a 76-byte hashing blob, shaped like a real block header, whose
 // previous-block hash and merkle root are made of fill.
 func Blob(fill byte) string {
+	return BlobAt(fill, Now)
+}
+
+// BlobAt is Blob with the block timestamp ts.
+func BlobAt(fill byte, ts time.Time) string {
 	var b bytes.Buffer
-	b.Write([]byte{0x10, 0x10})                   // major and minor version
-	b.Write([]byte{0xc4, 0xe5, 0xf0, 0xca, 0x06}) // timestamp varint
-	b.Write(bytes.Repeat([]byte{fill}, 32))       // previous block hash
-	b.Write([]byte{0, 0, 0, 0})                   // nonce
+	b.Write([]byte{0x10, 0x10}) // major and minor version
+	b.Write(binary.AppendUvarint(nil, uint64(ts.Unix())))
+	b.Write(bytes.Repeat([]byte{fill}, 32)) // previous block hash
+	b.Write([]byte{0, 0, 0, 0})             // nonce
 	b.Write(bytes.Repeat([]byte{fill ^ 0xff}, 32))
 	b.WriteByte(0x05) // transaction count
 	return hex.EncodeToString(b.Bytes())
