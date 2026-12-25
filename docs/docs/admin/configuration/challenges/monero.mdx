@@ -114,7 +114,9 @@ Without them the miner can't start, and visitors who agree fall back to the stan
 
 The page sends a mined share with a `POST` to `/.within.website/x/cmd/anubis/api/monero/check-share`, under your base prefix if you set one. Anubis checks the share, stores the result with the challenge, and answers `success`, `rejected` or `unavailable`. The check doesn't evaluate your policy, set a cookie or use up the challenge. After a success the page goes to `pass-challenge` like every other method, and Anubis passes the challenge on the stored result without checking the share again. After any other answer, or none, the page runs the standard check on the same challenge.
 
-Each attempt times out after 15 seconds. When no answer arrives, the page asks once more and gets the stored result, so a lost answer doesn't cost a second check. Requests larger than 1 KiB are refused.
+Each attempt times out after 15 seconds. When no answer arrives, the page asks once more and gets the stored result, so a lost answer doesn't cost a second check. Requests larger than 1 KiB are refused, and so are clients that take more than five seconds to send one. At most 256 share checks are in progress at once. Beyond that, the page runs the standard check.
+
+A challenge lasts 30 minutes. When a visitor comes back to a page that has been open for more than 20 minutes, or presses a button on it, the page loads a fresh challenge and asks again before it does any work.
 
 If a reverse proxy in front of Anubis forwards only some paths or methods, let this one through. Otherwise every visitor who mines falls back to the standard check.
 
@@ -138,7 +140,7 @@ In the browser:
 
 Your site never depends on the pool. When Anubis can't reach the pool, has no job yet, is still building the RandomX cache, or has handed out every nonce range of the pool's current template, visitors get the standard check without being asked. The same happens when the timestamp in the pool's current block template is more than two hours away from your server's clock. Anubis reconnects to the pool on its own, with backoff.
 
-A share that meets the pool's target is sent to the pool only while the pool's current job carries the work the share was mined on. When the pool sends the same work again under a new job ID, the share goes out under the new ID. A visitor whose work went stale still gets in. The share just isn't sent.
+A share that meets the pool's target is sent to the pool only while the pool's current job carries the work the share was mined on. When the pool sends the same work again under a new job ID, the share goes out under the new ID. A visitor whose work went stale still gets in. The share just isn't sent. Sending is best effort: a share can also be lost when the pool changes jobs at that moment, when the connection drops, or when too many shares are waiting to go out.
 
 If you run several Anubis instances against one shared store, each keeps its own pool session. An instance only sends shares for its own current job, so a share for work that another instance handed out is usually not sent. The visitor gets in either way.
 
