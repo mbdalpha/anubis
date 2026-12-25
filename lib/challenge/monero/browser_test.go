@@ -43,6 +43,10 @@ type browserRun struct {
 		Proof string `json:"proof"`
 		Kind  string `json:"kind"`
 	} `json:"passes"`
+	// Checks counts share checks the page sent, and LostChecks those whose
+	// reply never reached it.
+	Checks                   int    `json:"checks"`
+	LostChecks               int    `json:"lostChecks"`
 	NavigationsWhileChecking int    `json:"navigationsWhileChecking"`
 	ExtensionWaited          bool   `json:"extensionWaited"`
 	PassedBeforeExtension    bool   `json:"passedBeforeExtension"`
@@ -102,7 +106,7 @@ func TestBrowser(t *testing.T) {
 		if err := json.Unmarshal(out, &run); err != nil {
 			t.Fatalf("can't read browser output: %v\n%s", err, out)
 		}
-		t.Logf("statuses: %q, proofs: %q", run.StatusMessages, run.proofs())
+		t.Logf("statuses: %q, share checks: %d (%d lost), proofs: %q", run.StatusMessages, run.Checks, run.LostChecks, run.proofs())
 		return run
 	}
 
@@ -155,6 +159,26 @@ func TestBrowser(t *testing.T) {
 			t.Errorf("pass-challenge requests %q, want %q", got, want)
 		}
 	}
+	checks := func(t *testing.T, run browserRun, want, lost int) {
+		t.Helper()
+		if run.Checks != want || run.LostChecks != lost {
+			t.Errorf("the page sent %d share checks with %d lost, want %d with %d lost", run.Checks, run.LostChecks, want, lost)
+		}
+	}
+	oneShareAtThePool := func(t *testing.T) {
+		t.Helper()
+		select {
+		case sub := <-shares:
+			t.Logf("pool received share for job %s, nonce %s", sub.JobID, sub.Nonce)
+		case <-time.After(5 * time.Second):
+			t.Error("the agreeing visitor's share never reached the pool")
+		}
+		select {
+		case sub := <-shares:
+			t.Errorf("the pool received a second share: %+v", sub)
+		case <-time.After(time.Second):
+		}
+	}
 
 	t.Run("decline", func(t *testing.T) {
 		run := visit(t, "decline")
@@ -163,6 +187,7 @@ func TestBrowser(t *testing.T) {
 		noRandomX(t, run)
 		waitedForExtensions(t, run)
 		proofs(t, run, "sha256/document")
+		checks(t, run, 0, 0)
 	})
 
 	t.Run("agree", func(t *testing.T) {
@@ -170,7 +195,8 @@ func TestBrowser(t *testing.T) {
 		consentPage(t, run)
 		reachedSite(t, run.Body)
 		waitedForExtensions(t, run)
-		proofs(t, run, "share/fetch")
+		proofs(t, run, "share/document")
+		checks(t, run, 1, 0)
 		if len(run.ScriptsWithRandomX) == 0 {
 			t.Error("agreeing never fetched the RandomX library")
 		}
@@ -181,13 +207,7 @@ func TestBrowser(t *testing.T) {
 			t.Errorf("the page said %d workers but started %d", run.Workers, run.MinerWorkers)
 		}
 		t.Logf("browser hash rate: %.1f H/s with %d workers, %d ms from agreeing to the first hash, %d ms to the last report", run.HashRate, run.Workers, run.SetupMs, run.MiningMs)
-
-		select {
-		case sub := <-shares:
-			t.Logf("pool received share for job %s, nonce %s", sub.JobID, sub.Nonce)
-		case <-time.After(5 * time.Second):
-			t.Error("the agreeing visitor's share never reached the pool")
-		}
+		oneShareAtThePool(t)
 	})
 
 	t.Run("stop", func(t *testing.T) {
@@ -196,6 +216,7 @@ func TestBrowser(t *testing.T) {
 		reachedSite(t, run.Body)
 		waitedForExtensions(t, run)
 		proofs(t, run, "sha256/document")
+		checks(t, run, 0, 0)
 		if !run.StopFocused {
 			t.Error("the Stop button did not have focus while mining")
 		}
@@ -211,6 +232,7 @@ func TestBrowser(t *testing.T) {
 		run := visit(t, "close")
 		consentPage(t, run)
 		proofs(t, run)
+		checks(t, run, 0, 0)
 		if run.MinerWorkers == 0 || run.WorkersRunningAfterClose != 0 {
 			t.Errorf("%d of %d mining workers still ran after the page closed", run.WorkersRunningAfterClose, run.MinerWorkers)
 		}
@@ -223,7 +245,8 @@ func TestBrowser(t *testing.T) {
 		consentPage(t, run)
 		reachedSite(t, run.Body)
 		waitedForExtensions(t, run)
-		proofs(t, run, "share/fetch", "sha256/document")
+		proofs(t, run, "sha256/document")
+		checks(t, run, 1, 0)
 		if run.NavigationsWhileChecking != 0 {
 			t.Errorf("the page navigated %d times between the share and the standard check", run.NavigationsWhileChecking)
 		}
@@ -232,6 +255,22 @@ func TestBrowser(t *testing.T) {
 		}) {
 			t.Errorf("the visitor was not told why the standard check runs: %q", run.StatusMessages)
 		}
+	})
+
+	// The server checks the share, and its reply is lost. The page asks
+	// again, gets the stored result and passes with the share: one hash,
+	// one share at the pool, and no standard check.
+	t.Run("lost reply", func(t *testing.T) {
+		run := visit(t, "lost")
+		consentPage(t, run)
+		reachedSite(t, run.Body)
+		waitedForExtensions(t, run)
+		proofs(t, run, "share/document")
+		checks(t, run, 2, 1)
+		if slices.ContainsFunc(run.StatusMessages, func(s string) bool { return strings.Contains(s, "standard check") }) {
+			t.Errorf("the page ran the standard check: %q", run.StatusMessages)
+		}
+		oneShareAtThePool(t)
 	})
 
 	t.Run("framed", func(t *testing.T) {

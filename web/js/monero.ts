@@ -7,6 +7,7 @@ import { waitForExtensions } from "@lib/extensions";
 import { getRedirectUrl } from "@lib/redirect";
 import { g, j, u } from "@lib/xeact.mjs";
 import { MinerError, MiningWork, Share, mine, minerThreads } from "@lib/miner";
+import { checkShare } from "@lib/share-check";
 
 declare global {
   interface Window {
@@ -62,30 +63,28 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
       ...params,
     });
 
-  // The share goes out with fetch, so the page is still here if the server
-  // can't use it. A pass comes back as the redirect target in JSON. A 503
-  // means the server could not check the share, and anything else that it
-  // turned the share down. Either way the challenge stays open, and the
-  // returned notice says why the standard check runs instead.
+  // The share goes to the share check with fetch, so the page is still here
+  // whatever the answer. Checking spends nothing. Only a share the server
+  // found good passes the challenge, with a navigation like every other
+  // proof. Otherwise the challenge stays open, and the returned notice says
+  // why the standard check runs instead.
   const passWithShare = async (
-    params: Record<string, string>,
+    share: Record<string, string>,
   ): Promise<string | null> => {
-    await waitForExtensions();
-    try {
-      const resp = await fetch(
-        passURL({ ...params, proof: "share", format: "json" }),
-      );
-      if (resp.ok) {
-        const { redirect } = await resp.json();
-        window.location.replace(redirect);
-        return null;
-      }
-      return resp.status === 503
-        ? t("monero_unavailable")
-        : t("monero_rejected");
-    } catch {
-      return t("monero_unavailable");
+    const result = await checkShare(
+      `${basePrefix}/.within.website/x/cmd/anubis/api/monero/check-share`,
+      { id: challenge.id, ...share },
+      // The server waits up to ten seconds for a free hashing slot.
+      { timeoutMs: 15_000, attempts: 2 },
+    );
+    if (result !== "success") {
+      return result === "rejected"
+        ? t("monero_rejected")
+        : t("monero_unavailable");
     }
+    await waitForExtensions();
+    window.location.replace(passURL({ proof: "share" }));
+    return null;
   };
 
   const runStandardCheck = async (notice: string | null) => {

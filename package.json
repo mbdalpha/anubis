@@ -8,6 +8,7 @@
     "test:wasm-frontend": "node --test web/js/algorithms/wasm.test.mjs",
     "test:randomx": "node --test web/js/worker/randomx.test.mjs",
     "test:miner": "node --test web/js/lib/miner.test.mjs",
+    "test:share-check": "node --test web/js/lib/share-check.test.mjs",
     "test:spelling": "git diff --name-only HEAD | npx cspell --file-list stdin",
     "test:spelling:all:": "cspell .",
     "test:spelling:sort": "node .vscode/scripts/sort-project-words.mjs",
