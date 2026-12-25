@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- This changes the project to: -->
 
+- Add the opt-in `monero` challenge method, which asks visitors whether they will mine Monero for the site owner and gives the standard check to everyone who declines. See [Monero mining](./admin/configuration/challenges/monero.mdx).
+
 ## v1.29.1: Y'mhitra Rhul: Echo 1
 
 A rebuild of v1.29.0 against Go 1.27.5 ([#2178](https://github.com/TecharoHQ/anubis/issues/2178)). If you consume Anubis source tarballs, no action is required.

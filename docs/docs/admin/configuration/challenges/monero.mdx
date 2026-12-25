@@ -1,0 +1,184 @@
+# Monero mining (opt-in)
+
+The `monero` challenge method asks each visitor whether they will mine a small amount of [Monero](https://www.getmonero.org/) (XMR) for you instead of doing the standard check. Visitors who agree solve a [RandomX](https://github.com/tevador/RandomX) proof of work on your mining pool's current job. Visitors who decline get the ordinary SHA-256 [proof of work](./proof-of-work.mdx) and the same access.
+
+:::warning
+
+This earns almost nothing. See [Earnings](#earnings) before you turn it on. Treat it as an experiment, not as a way to pay for hosting.
+
+:::
+
+## What visitors see
+
+The challenge page explains, in plain words, that:
+
+- their browser can mine Monero, a cryptocurrency, instead of doing the standard check;
+- the money goes to the owner of the site, not to them;
+- mining uses their processor and battery, needs about 256 MB of memory, and how long it usually takes;
+- they can use the standard check instead and get the same access.
+
+Two buttons follow, the same size and style: **Mine Monero** and **Use the standard check**. Neither is selected for them. Both are ordinary buttons that work with a keyboard and a screen reader.
+
+Nothing related to RandomX is downloaded or run before the visitor presses **Mine Monero**. Mining stops when the check passes, when the visitor presses **Stop mining**, or when they leave the page. Nothing keeps running on your site after the check. A visitor who stops mining, runs out of memory, or whose browser can't run the miner falls back to the standard check, with a message that says so.
+
+There is no setting that skips the question. Every visitor who is offered mining is asked first.
+
+## Configuration
+
+Add a top-level `monero` block to your policy file and use `algorithm: monero` in the rules that should offer mining:
+
+```yaml
+monero:
+  # host:port of a Monero stratum pool. No URL scheme.
+  pool: pool.example.com:3333
+  # Connect to the pool over TLS.
+  tls: false
+  # Your Monero mainnet address. Payouts go here.
+  wallet: YOUR_MONERO_WALLET_ADDRESS
+  # Optional. Many pools use this as a worker name. Defaults to "x".
+  password: anubis
+  # Optional. Difficulty of the SHA-256 check for visitors who decline,
+  # and for everyone while the pool is unavailable. Defaults to 4.
+  fallbackDifficulty: 4
+
+bots:
+  - name: everyone-else
+    path_regex: .*
+    action: CHALLENGE
+    challenge:
+      algorithm: monero
+      difficulty: 8
+```
+
+Anubis refuses to start when:
+
+- a rule uses `algorithm: monero` and there is no `monero` block;
+- `pool` is not `host:port`;
+- `wallet` is not a valid Monero mainnet address. Anubis checks the address's encoding, network and checksum, so a typo is caught at startup. It cannot check that you hold the keys;
+- a `monero` rule has a difficulty above 12, or `fallbackDifficulty` is outside 0 to 64.
+
+### Difficulty
+
+For `monero`, difficulty `N` means 2<sup>N</sup> RandomX hashes on average: 8 is 256 hashes, 9 is 512. This is not the same scale as the `fast` method, where each step multiplies the work by 16. Each visitor searches 65,536 nonces, so the maximum is 12; above that, a visible share of visitors would run out of nonces.
+
+RandomX is slow in a browser, so keep the difficulty low. Average time to pass, measured in headless Chromium 159 on a desktop Ryzen 9 3900X (13.8 hashes per second with one worker, 34.9 with four, about one second to start). Phones and older laptops will be slower:
+
+| Difficulty | Hashes | One worker   | Four workers |
+| :--------- | :----- | :----------- | :----------- |
+| 8          | 256    | about 20 s   | about 8 s    |
+| 9          | 512    | about 38 s   | about 16 s   |
+| 10         | 1,024  | about 75 s   | about 30 s   |
+| 12         | 4,096  | about 5 min  | about 2 min  |
+
+The consent page tells visitors the one-worker time, rounded up to five seconds, because that is the slow case.
+
+`fallbackDifficulty` uses the `fast` scale.
+
+## Headers and Content-Security-Policy
+
+Anubis sets these headers on the `monero` challenge page:
+
+```text
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: credentialless
+```
+
+They make the page [cross-origin isolated](https://developer.mozilla.org/en-US/docs/Web/API/Window/crossOriginIsolated), which lets several browser workers share one 256 MiB RandomX cache. `credentialless` still loads cross-origin images, for example one in your impressum footer, without cookies. Browsers that don't support it, and setups where your reverse proxy removes or overrides these headers, mine with a single worker, more slowly.
+
+If you send a [Content-Security-Policy](../content-security-policy.mdx) on the challenge page, start from the policy on that page and add `'wasm-unsafe-eval'` to `script-src`:
+
+```text
+script-src  'self' 'unsafe-inline' 'wasm-unsafe-eval';
+connect-src 'self';
+worker-src  'self' blob:;
+```
+
+- The miner compiles WebAssembly at runtime, which needs `'wasm-unsafe-eval'`.
+- The page fetches the miner once (`connect-src 'self'`) and starts its workers from a `blob:` URL. For this method `blob:` in `worker-src` is required, not optional: a worker started from a `blob:` URL inherits the page's cross-origin isolation, and browsers refuse a worker loaded from its own URL under the page's `Cross-Origin-Embedder-Policy`.
+- Blob workers inherit the challenge page's policy, so these sources go on the page's policy.
+
+Without them the miner can't start, and visitors who agree fall back to the standard check with a message that says so.
+
+## Resource use
+
+On the server:
+
+- One RandomX cache of 256 MiB per seed hash. Anubis keeps the current seed and the previous one at most, so up to 512 MiB, plus a 2 MiB scratchpad for each verification VM, at most four per cache. The Monero seed hash changes every 2,048 blocks, about every three days.
+- Caches are built in the background when the pool sends a job with a new seed. Building one took 1.2 seconds of CPU on a Ryzen 9 3900X. Until it is ready, visitors get the standard check.
+- Each share costs one RandomX hash in light mode: 20 ms on the same machine (`BenchmarkVerifierHash` in `lib/challenge/monero`). At most four verifications run at once (fewer on machines with fewer cores), so one instance checks at most about 200 shares a second; a busier site waits for a free slot, up to ten seconds. Each challenge gets one attempt, so forged shares cost at most one hash per challenge issued.
+
+In the browser:
+
+- One 256 MiB cache, plus a few MiB per worker.
+- Up to half the visitor's cores, at most four workers, when the page is cross-origin isolated. One worker otherwise.
+- On the machine above, 13.8 hashes per second with one worker and 34.9 with four. Those are one desktop's numbers, not an average over visitors.
+
+## When the pool is unavailable
+
+Your site never depends on the pool. When Anubis can't reach the pool, has no job yet, is still building the RandomX cache, or has handed out every nonce range of the current job, visitors get the standard check without being asked. Anubis reconnects to the pool on its own, with backoff.
+
+A share that meets the pool's target is sent to the pool only if its job is still the current one. A visitor whose job went stale still gets in. The share just isn't sent.
+
+If you run several Anubis instances against one shared store, each keeps its own pool session. An instance only sends shares for its own current job, so a share for work that another instance handed out is usually not sent. The visitor gets in either way.
+
+## Metrics
+
+- `anubis_monero_pool_connected` is 1 while a pool session is logged in.
+- `anubis_monero_pool_shares_total{result="submitted|accepted|rejected"}` counts shares sent to the pool and the pool's verdicts.
+- `anubis_time_taken{method="monero"}` and `anubis_time_taken{method="monero-sha256"}` time the two paths.
+
+## Earnings
+
+Your expected earnings depend only on how many hashes visitors do, not on how fast they do them. A visitor who mines at difficulty `N` does 2<sup>N</sup> hashes on average. The share they report is checked against your pool's target, and on average that works out to exactly the work they did.
+
+Expected XMR per hash is the block reward divided by the network difficulty. With a network difficulty of 798.6 billion, a 0.6 XMR block reward and XMR at $385.69 (figures at the time of writing):
+
+| Hashes per agreeing visitor        | Earnings per million agreeing visitors (estimate) |
+| :--------------------------------- | :------------------------------------------------ |
+| 256 (difficulty 8)                 | about $0.07                                       |
+| 512 (difficulty 9)                 | about $0.15                                       |
+| 1,024 (difficulty 10)              | about $0.30                                       |
+| 4,096 (difficulty 12, the maximum) | about $1.19                                       |
+
+For comparison, 15 seconds of mining at the rates measured above is 207 hashes with one worker (about $0.06 per million visitors) or 524 with four (about $0.15).
+
+Before pool fees, and only for visitors who agree. All figures are estimates: network difficulty, block reward and price change constantly. Most pools also have a minimum payout, which a small site may take a long time to reach.
+
+## Licenses
+
+The browser miner includes [randomx.js](https://github.com/l1mey112/randomx.js) 0.1.3. The server verifies hashes with [go-randomx](https://git.gammaspectra.live/P2Pool/go-randomx) v4.7.0. Both are under the BSD 3-Clause license:
+
+```text
+randomx.js
+Copyright (c) 2018-2019, tevador <tevador@gmail.com>
+Copyright (c) 2024, l-m <l-m@l-m.dev>
+
+go-randomx
+Copyright (c) 2024 WeebDataHoarder, DERO Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```
