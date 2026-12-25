@@ -66,6 +66,7 @@ type ParsedConfig struct {
 	GeoIP             *geoip.DB
 	LogASN            bool
 	NeedJA4H          bool
+	Monero            *config.Monero
 }
 
 func newParsedConfig(orig *config.Config) *ParsedConfig {
@@ -74,6 +75,7 @@ func newParsedConfig(orig *config.Config) *ParsedConfig {
 		OpenGraph:   orig.OpenGraph,
 		StatusCodes: orig.StatusCodes,
 		Metrics:     orig.Metrics,
+		Monero:      orig.Monero,
 	}
 }
 

@@ -318,6 +318,7 @@ type fileConfig struct {
 	Metrics     *Metrics            `json:"metrics,omitempty"`
 	Honeypot    *Honeypot           `json:"honeypot"`
 	GeoIP       *GeoIPDatabases     `json:"geoip,omitempty"`
+	Monero      *Monero             `json:"monero,omitempty"`
 }
 
 func (c *fileConfig) Valid() error {
@@ -377,6 +378,12 @@ func (c *fileConfig) Valid() error {
 		}
 	}
 
+	if c.Monero != nil {
+		if err := c.Monero.Valid(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	if len(errs) != 0 {
 		return fmt.Errorf("config is not valid:\n%w", errors.Join(errs...))
 	}
@@ -423,6 +430,7 @@ func Load(fin io.Reader, fname string) (*Config, error) {
 		Metrics:     c.Metrics,
 		Honeypot:    c.Honeypot,
 		GeoIP:       c.GeoIP,
+		Monero:      c.Monero,
 	}
 
 	if c.OpenGraph.TimeToLive != "" {
@@ -474,6 +482,8 @@ func Load(fin io.Reader, fname string) (*Config, error) {
 		result.Thresholds = append(result.Thresholds, t)
 	}
 
+	validationErrs = append(validationErrs, moneroRuleErrors(c.Monero, result.Bots, result.Thresholds)...)
+
 	if len(validationErrs) > 0 {
 		return nil, fmt.Errorf("errors validating policy config %s: %w", fname, errors.Join(validationErrs...))
 	}
@@ -517,6 +527,7 @@ type Config struct {
 	Metrics     *Metrics
 	Honeypot    *Honeypot
 	GeoIP       *GeoIPDatabases
+	Monero      *Monero
 }
 
 func (c Config) Valid() error {
