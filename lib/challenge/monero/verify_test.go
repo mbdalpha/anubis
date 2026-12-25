@@ -35,14 +35,14 @@ func mustHash(s string) (out [32]byte) {
 	return out
 }
 
-func newTestVerifier(t *testing.T, maxSeeds, concurrency int) *verifier {
+func newTestVerifier(t testing.TB, maxSeeds, concurrency int) *verifier {
 	t.Helper()
 	v := newVerifier(maxSeeds, concurrency)
 	t.Cleanup(v.close)
 	return v
 }
 
-func waitReady(t *testing.T, v *verifier, seed [32]byte) {
+func waitReady(t testing.TB, v *verifier, seed [32]byte) {
 	t.Helper()
 	deadline := time.Now().Add(time.Minute)
 	for !v.ready(seed) {
@@ -169,5 +169,26 @@ func TestMeetsDifficulty(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// BenchmarkVerifierHash measures what one share costs the server: a light-mode
+// RandomX hash with the cache built and a VM ready. The docs quote it.
+func BenchmarkVerifierHash(b *testing.B) {
+	v := newTestVerifier(b, 1, 1)
+
+	start := time.Now()
+	v.prepare(liveSeed)
+	waitReady(b, v, liveSeed)
+	b.Logf("building the cache took %v", time.Since(start))
+
+	if _, err := v.hash(b.Context(), liveSeed, liveBlob); err != nil {
+		b.Fatal(err)
+	}
+
+	for b.Loop() {
+		if _, err := v.hash(b.Context(), liveSeed, liveBlob); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
