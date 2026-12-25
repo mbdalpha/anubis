@@ -29,6 +29,11 @@ const (
 	maxCheckBody = 1 << 10
 	// checkTimeout bounds a share check, waiting for a hashing slot included.
 	checkTimeout = verifyTimeout + 5*time.Second
+	// bodyTimeout bounds how long a client may take to send its share.
+	bodyTimeout = 5 * time.Second
+	// maxChecks bounds the share checks in progress, including those that wait
+	// for another check of the same challenge.
+	maxChecks = 256
 )
 
 // result is what checking a share found, as the page sees it.
@@ -65,6 +70,12 @@ func Start(lg *slog.Logger, cfg *config.Monero, st store.Interface) http.Handler
 func (i *Impl) shareChecker(lg *slog.Logger, cfg *config.Monero, st store.Interface) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxCheckBody)
+		// The deadline covers only the form, because a check can take longer.
+		// It stays in place when the form doesn't arrive, or the server would
+		// wait for the rest of it before it answers. Writers that don't support
+		// deadlines keep the server's own.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(bodyTimeout))
 		if err := r.ParseForm(); err != nil {
 			status := http.StatusBadRequest
 			var tooLarge *http.MaxBytesError
@@ -74,10 +85,19 @@ func (i *Impl) shareChecker(lg *slog.Logger, cfg *config.Monero, st store.Interf
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
+		_ = rc.SetReadDeadline(time.Time{})
 		id := r.PostFormValue("id")
 		share, err := parseShare(r)
 		if id == "" || err != nil {
 			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
+
+		select {
+		case i.checks <- struct{}{}:
+			defer func() { <-i.checks }()
+		default:
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
 		}
 

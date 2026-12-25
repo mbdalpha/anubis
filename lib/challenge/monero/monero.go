@@ -82,6 +82,8 @@ type Impl struct {
 	// checking holds the challenges whose share is being checked. Each
 	// channel closes when its check ends.
 	checking map[string]chan struct{}
+	// checks has one entry per share check in progress.
+	checks chan struct{}
 }
 
 func newImpl(ctx context.Context, v *verifier) *Impl {
@@ -92,6 +94,7 @@ func newImpl(ctx context.Context, v *verifier) *Impl {
 		sha256:   &proofofwork.Impl{Algorithm: config.MoneroAlgorithm + "-sha256"},
 		pools:    map[poolKey]*stratum.Client{},
 		checking: map[string]chan struct{}{},
+		checks:   make(chan struct{}, maxChecks),
 	}
 }
 
