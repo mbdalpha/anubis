@@ -102,7 +102,7 @@ export const mine = async (options: MineOptions): Promise<Share> => {
   }
 };
 
-const runWorkers = (
+export const runWorkers = (
   spawner: WorkerSpawner,
   { work, threads, signal, onProgress }: MineOptions,
 ): Promise<Share> =>
@@ -128,7 +128,7 @@ const runWorkers = (
     const fail = (kind: MinerErrorKind, message: string) =>
       settle(() => reject(new MinerError(kind, message)));
 
-    const start = (index: number, cache?: unknown) => {
+    const spawnWorker = (index: number, cache?: unknown) => {
       const worker = spawner.spawn();
       workers.push(worker);
 
@@ -170,6 +170,19 @@ const runWorkers = (
         cache,
       };
       worker.postMessage(message);
+    };
+
+    // Starting a worker can throw, for instance when the browser is out of
+    // memory. That ends every worker, as a worker's own error does.
+    const start = (index: number, cache?: unknown) => {
+      if (settled) {
+        return;
+      }
+      try {
+        spawnWorker(index, cache);
+      } catch (err) {
+        fail("failed", `a worker could not start: ${err}`);
+      }
     };
 
     if (signal.aborted) {
