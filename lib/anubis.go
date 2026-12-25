@@ -712,6 +712,10 @@ func (s *Server) PassChallenge(w http.ResponseWriter, r *http.Request) {
 				lg.ErrorContext(r.Context(), "challenge failed", "err", err)
 				s.respondWithStatus(w, r, cerr.PublicReason, makeCode(err), cerr.StatusCode)
 				return
+			case errors.Is(err, challenge.ErrUnavailable):
+				lg.WarnContext(r.Context(), "challenge could not be checked, it stays open", "err", err)
+				s.respondWithStatus(w, r, cerr.PublicReason, makeCode(err), cerr.StatusCode)
+				return
 			case errors.Is(err, challenge.ErrInvalidFormat), errors.Is(err, challenge.ErrMissingField):
 				lg.ErrorContext(r.Context(), "invalid challenge format", "err", err)
 				s.respondWithError(w, r, cerr.PublicReason, makeCode(err))
@@ -798,7 +802,18 @@ func (s *Server) PassChallenge(w http.ResponseWriter, r *http.Request) {
 		challengesValidated.WithLabelValues(rule.Challenge.Algorithm, asn, asnDesc).Inc()
 	}
 	lg.DebugContext(r.Context(), "challenge passed, redirecting to app")
-	http.Redirect(w, r, s.withRefererAttributionQuery(redir, chall.Metadata["Referer"], r.Host), http.StatusFound)
+	target := s.withRefererAttributionQuery(redir, chall.Metadata["Referer"], r.Host)
+	if r.FormValue("format") == "json" {
+		// A page that passes the challenge with fetch can't read a redirect.
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(struct {
+			Redirect string `json:"redirect"`
+		}{target}); err != nil {
+			lg.DebugContext(r.Context(), "can't write the redirect target", "err", err)
+		}
+		return
+	}
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 // refererAttributionQueryParams lists query parameters that already carry

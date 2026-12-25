@@ -2,6 +2,7 @@ package monero
 
 import (
 	"encoding/hex"
+	"sync"
 	"testing"
 
 	"github.com/TecharoHQ/anubis/lib/challenge/monero/stratum"
@@ -34,4 +35,20 @@ func Mine(t testing.TB, blobHex, seedHex string, difficulty int) (nonce, hash st
 	}
 	t.Fatal("searched the whole nonce range")
 	return "", ""
+}
+
+// HoldVerifier takes every place in the process-wide verifier's queue until
+// the returned function runs or the test ends, so that no share can be checked.
+func HoldVerifier(t testing.TB) (release func()) {
+	t.Helper()
+	for range cap(impl.verifier.admitted) {
+		impl.verifier.admitted <- struct{}{}
+	}
+	release = sync.OnceFunc(func() {
+		for range cap(impl.verifier.admitted) {
+			<-impl.verifier.admitted
+		}
+	})
+	t.Cleanup(release)
+	return release
 }

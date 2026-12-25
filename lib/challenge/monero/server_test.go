@@ -47,15 +47,19 @@ const twoRules = `bots:
 
 // startSite runs Anubis with bots and a monero block for a fake pool in front
 // of a page that says "protected content", and waits until it offers mining
-// at offerPath.
-func startSite(t *testing.T, bots, offerPath string, opts lib.Options) *httptest.Server {
+// at offerPath. Every hash is a share for the fake pool, which reports the
+// shares it receives.
+//
+// Requests reach Anubis without Sec-Fetch-Dest, so that a framed page in a
+// browser test has to notice the frame itself. TestImpl covers the header.
+func startSite(t *testing.T, bots string, fallbackDifficulty int, offerPath string, opts lib.Options) (string, <-chan stratumtest.SubmitParams) {
 	t.Helper()
 
 	pool := stratumtest.New(t)
-	pool.Serve(stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+	shares := pool.Serve(stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
 
 	fname := filepath.Join(t.TempDir(), "policy.yaml")
-	policy := bots + fmt.Sprintf("monero:\n  pool: %s\n  wallet: %s\n  fallbackDifficulty: 1\n", pool.Addr(), fakeWallet)
+	policy := bots + fmt.Sprintf("monero:\n  pool: %s\n  wallet: %s\n  fallbackDifficulty: %d\n", pool.Addr(), fakeWallet, fallbackDifficulty)
 	if err := os.WriteFile(fname, []byte(policy), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -77,12 +81,13 @@ func startSite(t *testing.T, bots, offerPath string, opts lib.Options) *httptest
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Real-IP", "127.0.0.1")
+		r.Header.Del("Sec-Fetch-Dest")
 		srv.ServeHTTP(w, r)
 	}))
 	t.Cleanup(ts.Close)
 
 	waitForMiningOffer(t, ts.URL+offerPath)
-	return ts
+	return ts.URL, shares
 }
 
 // visitor is one browser with its own cookies. It doesn't follow redirects.
@@ -222,7 +227,7 @@ func hasAuthCookie(resp *http.Response) bool {
 
 // A proof only counts for the rule that issued its challenge.
 func TestProofIsBoundToItsRule(t *testing.T) {
-	ts := startSite(t, twoRules, "/cheap/page", lib.Options{})
+	site, _ := startSite(t, twoRules, 1, "/cheap/page", lib.Options{})
 
 	for _, tt := range []struct {
 		name   string
@@ -236,7 +241,7 @@ func TestProofIsBoundToItsRule(t *testing.T) {
 		{"standard check for another rule", (*visitor).sha256, "/dear/page", http.StatusForbidden},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			v := newVisitor(t, ts.URL)
+			v := newVisitor(t, site)
 			page := v.challenge("/cheap/page", nil)
 
 			resp, body := v.pass(page, tt.redir, tt.proof(v, page))

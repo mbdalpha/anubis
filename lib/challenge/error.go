@@ -11,6 +11,9 @@ var (
 	ErrMissingField  = errors.New("challenge: missing field")
 	ErrInvalidFormat = errors.New("challenge: field has invalid format")
 	ErrInvalidInput  = errors.New("challenge: input is nil or missing required fields")
+	// ErrUnavailable means the proof could not be checked right now. The
+	// challenge stays unspent, so the client may still pass it another way.
+	ErrUnavailable = errors.New("challenge: the proof can't be checked right now")
 )
 
 func NewError(verb, publicReason string, privateReason error) *Error {

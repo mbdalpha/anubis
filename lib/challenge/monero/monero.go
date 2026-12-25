@@ -334,7 +334,7 @@ func (i *Impl) validateShare(r *http.Request, lg *slog.Logger, in *chall.Validat
 	defer cancel()
 	got, err := i.verifier.hash(hashCtx, a.Seed, input)
 	if err != nil {
-		return chall.NewError("validate", "can't check the share right now", err)
+		return unavailable(err)
 	}
 	if got != share.hash {
 		return failed(ErrForgedHash)
@@ -350,6 +350,16 @@ func (i *Impl) validateShare(r *http.Request, lg *slog.Logger, in *chall.Validat
 	}
 
 	return nil
+}
+
+// unavailable reports a share that was not checked because the verifier failed
+// before hashing: too many shares waiting, no free slot in time, or the seed's
+// cache gone. PassChallenge answers 503 and leaves the challenge unspent, so the
+// page can pass it with the standard check.
+func unavailable(err error) error {
+	e := chall.NewError("validate", "the mined result can't be checked right now", fmt.Errorf("%w: %w", chall.ErrUnavailable, err))
+	e.StatusCode = http.StatusServiceUnavailable
+	return e
 }
 
 // failed rejects a share. PassChallenge shows the visitor the reason.
