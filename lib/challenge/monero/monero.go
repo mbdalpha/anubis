@@ -39,6 +39,7 @@ var (
 	errNoJob         = errors.New("monero: the pool has no current job")
 	errCacheNotReady = errors.New("monero: the RandomX cache for this job is still being built")
 	errSlotsUsed     = errors.New("monero: no free nonce range in the pool's current job")
+	errFramed        = errors.New("monero: the browser is loading the page into a frame")
 )
 
 const (
@@ -215,7 +216,7 @@ func (i *Impl) Issue(w http.ResponseWriter, r *http.Request, lg *slog.Logger, in
 		Strings:          scriptStrings(loc),
 	}
 
-	work, err := i.assign(r.Context(), in)
+	work, err := i.assign(r, in)
 	if err != nil {
 		lg.DebugContext(r.Context(), "issuing the SHA-256 challenge instead of mining", "reason", err)
 		return page(loc, data, 0), nil
@@ -224,7 +225,15 @@ func (i *Impl) Issue(w http.ResponseWriter, r *http.Request, lg *slog.Logger, in
 	return page(loc, data, estimateSeconds(work.Difficulty)), nil
 }
 
-func (i *Impl) assign(ctx context.Context, in *chall.IssueInput) (miningWork, error) {
+func (i *Impl) assign(r *http.Request, in *chall.IssueInput) (miningWork, error) {
+	// A page that frames the challenge could hide the disclosure and trick a
+	// click. The page script checks for a frame too, for browsers that don't
+	// send Sec-Fetch-Dest.
+	switch r.Header.Get("Sec-Fetch-Dest") {
+	case "iframe", "frame", "embed", "object", "fencedframe":
+		return miningWork{}, errFramed
+	}
+
 	p := i.pool(in.Monero)
 
 	job, ok := p.client.Current()
@@ -246,7 +255,7 @@ func (i *Impl) assign(ctx context.Context, in *chall.IssueInput) (miningWork, er
 		Target:     job.Target,
 		Difficulty: in.Rule.Challenge.Difficulty,
 	}
-	if err := assignments(in.Store).Set(ctx, in.Challenge.ID, a, assignmentTTL); err != nil {
+	if err := assignments(in.Store).Set(r.Context(), in.Challenge.ID, a, assignmentTTL); err != nil {
 		return miningWork{}, fmt.Errorf("can't store assignment: %w", err)
 	}
 

@@ -102,13 +102,17 @@ type issued struct {
 
 func (h *harness) issue() issued {
 	h.t.Helper()
+	return h.issueFor(httptest.NewRequest(http.MethodGet, "/", nil))
+}
+
+func (h *harness) issueFor(r *http.Request) issued {
+	h.t.Helper()
 
 	c := challengetest.New(h.t)
 	c.Method = config.MoneroAlgorithm
 	c.PolicyRuleHash = rule().Hash()
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	comp, err := h.impl.Issue(w, r, slog.New(slog.DiscardHandler), &chall.IssueInput{
 		Rule:      rule(),
 		Challenge: c,
@@ -421,6 +425,36 @@ func TestImpl(t *testing.T) {
 		nonce, hash := h.mine(got.data.Mining, true)
 		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	// A page that frames the challenge could hide the disclosure and trick a
+	// click, so a framed challenge never offers mining.
+	t.Run("a framed page gets the standard check", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+
+		for _, tt := range []struct {
+			dest   string
+			mining bool
+		}{
+			{"document", true},
+			{"iframe", false},
+			{"frame", false},
+			{"embed", false},
+			{"object", false},
+			{"fencedframe", false},
+		} {
+			t.Run(tt.dest, func(t *testing.T) {
+				r := httptest.NewRequest(http.MethodGet, "/", nil)
+				r.Header.Set("Sec-Fetch-Dest", tt.dest)
+				got := h.issueFor(r)
+				if (got.data.Mining != nil) != tt.mining {
+					t.Errorf("mining offered: %v, want %v", got.data.Mining != nil, tt.mining)
+				}
+				if strings.Contains(got.html, `id="monero-agree"`) != tt.mining {
+					t.Errorf("consent shown: %v, want %v", !tt.mining, tt.mining)
+				}
+			})
 		}
 	})
 

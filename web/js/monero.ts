@@ -92,7 +92,10 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
     }
   };
 
-  if (data.mining === null) {
+  // A page that frames this one could hide the disclosure and trick a click,
+  // so a framed page never offers mining.
+  const framed = window.top !== window.self;
+  if (data.mining === null || framed) {
     await runStandardCheck(null);
     return;
   }
@@ -105,6 +108,7 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
   const choice = await new Promise<Choice>((resolve) => {
     agree.onclick = () => resolve("mine");
     decline.onclick = () => resolve("standard");
+    consent.hidden = false;
     agree.disabled = false;
     decline.disabled = false;
   });

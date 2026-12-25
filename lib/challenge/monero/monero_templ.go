@@ -66,7 +66,7 @@ func page(localizer *localization.SimpleLocalizer, data pageData, seconds int) t
 			return templ_7745c5c3_Err
 		}
 		if data.Mining != nil {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "<section id=\"monero-consent\" class=\"monero-consent\" aria-labelledby=\"monero-consent-title\"><h2 id=\"monero-consent-title\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "<section id=\"monero-consent\" class=\"monero-consent\" aria-labelledby=\"monero-consent-title\" hidden><h2 id=\"monero-consent-title\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}

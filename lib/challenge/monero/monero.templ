@@ -50,7 +50,7 @@ templ page(localizer *localization.SimpleLocalizer, data pageData, seconds int) 
 		<img id="image" alt="" style="width:100%;max-width:256px;" src={ anubis.BasePrefix + "/.within.website/x/cmd/anubis/static/img/pensive.webp?cacheBuster=" + anubis.Version }/>
 		<img alt="" style="display:none;" src={ anubis.BasePrefix + "/.within.website/x/cmd/anubis/static/img/happy.webp?cacheBuster=" + anubis.Version }/>
 		if data.Mining != nil {
-			<section id="monero-consent" class="monero-consent" aria-labelledby="monero-consent-title">
+			<section id="monero-consent" class="monero-consent" aria-labelledby="monero-consent-title" hidden>
 				<h2 id="monero-consent-title">{ localizer.T("monero_consent_title") }</h2>
 				<p>{ localizer.T("monero_consent_what") }</p>
 				<p>{ localizer.TData("monero_consent_cost", map[string]any{"Seconds": seconds}) }</p>
