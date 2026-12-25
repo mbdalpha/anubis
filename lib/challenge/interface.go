@@ -49,6 +49,7 @@ type IssueInput struct {
 	Challenge *Challenge
 	OGTags    map[string]string
 	Store     store.Interface
+	Monero    *config.Monero
 }
 
 func (in *IssueInput) Valid() error {
@@ -71,6 +72,7 @@ type ValidateInput struct {
 	Rule      *policy.Bot
 	Challenge *Challenge
 	Store     store.Interface
+	Monero    *config.Monero
 }
 
 func (in *ValidateInput) Valid() error {

@@ -43,6 +43,7 @@ import (
 
 	// challenge implementations
 	_ "github.com/TecharoHQ/anubis/lib/challenge/metarefresh"
+	_ "github.com/TecharoHQ/anubis/lib/challenge/monero"
 	_ "github.com/TecharoHQ/anubis/lib/challenge/preact"
 	_ "github.com/TecharoHQ/anubis/lib/challenge/proofofwork"
 	_ "github.com/TecharoHQ/anubis/lib/challenge/wasm"
@@ -694,6 +695,7 @@ func (s *Server) PassChallenge(w http.ResponseWriter, r *http.Request) {
 		Challenge: chall,
 		Rule:      rule,
 		Store:     s.store,
+		Monero:    s.policy.Monero,
 	}
 
 	if err := impl.Validate(r, lg, in); err != nil {

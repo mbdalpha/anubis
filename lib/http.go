@@ -367,6 +367,7 @@ func (s *Server) RenderIndex(w http.ResponseWriter, r *http.Request, cr policy.C
 		Challenge: chall,
 		OGTags:    ogTags,
 		Store:     s.store,
+		Monero:    s.policy.Monero,
 	}
 
 	component, err := impl.Issue(w, r, lg, in)

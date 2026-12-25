@@ -8,19 +8,21 @@ import (
 
 	"github.com/TecharoHQ/anubis/lib/challenge"
 	"github.com/TecharoHQ/anubis/lib/challenge/challengetest"
+	"github.com/TecharoHQ/anubis/lib/challenge/monero/stratum/stratumtest"
 	"github.com/TecharoHQ/anubis/lib/config"
 	"github.com/TecharoHQ/anubis/lib/policy"
 )
 
 // TestChallengePagesHaveScriptWatchdog makes sure every challenge that hands
-// its work to main.mjs also ships the bootstrap watchdog that re-injects
-// main.mjs when it fails to load.
+// its work to a page script (main.mjs, or monero.mjs) also ships the bootstrap
+// watchdog that re-injects the script when it fails to load.
 func TestChallengePagesHaveScriptWatchdog(t *testing.T) {
 	needsWatchdog := map[string]bool{
 		"argon2id":    true,
 		"fast":        true,
 		"hashx":       true,
 		"metarefresh": false,
+		"monero":      true,
 		"preact":      false,
 		"sha256":      true,
 		"slow":        true,
@@ -49,6 +51,11 @@ func TestChallengePagesHaveScriptWatchdog(t *testing.T) {
 					},
 				},
 				Challenge: challengetest.New(t),
+			}
+			if method == config.MoneroAlgorithm {
+				// A fake pool that never sends a job, so the page offers only
+				// the SHA-256 check. Both versions of the page load monero.mjs.
+				in.Monero = &config.Monero{Pool: stratumtest.New(t).Addr(), Wallet: "fake-pool-login"}
 			}
 
 			cmp, err := impl.Issue(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), slog.With(), in)

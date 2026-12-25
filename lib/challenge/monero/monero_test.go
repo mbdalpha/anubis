@@ -1,0 +1,505 @@
+package monero
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	chall "github.com/TecharoHQ/anubis/lib/challenge"
+	"github.com/TecharoHQ/anubis/lib/challenge/challengetest"
+	"github.com/TecharoHQ/anubis/lib/challenge/monero/stratum"
+	"github.com/TecharoHQ/anubis/lib/challenge/monero/stratum/stratumtest"
+	"github.com/TecharoHQ/anubis/lib/config"
+	"github.com/TecharoHQ/anubis/lib/localization"
+	"github.com/TecharoHQ/anubis/lib/policy"
+	"github.com/TecharoHQ/anubis/lib/store"
+	"github.com/TecharoHQ/anubis/lib/store/memory"
+)
+
+const (
+	testDifficulty   = 2
+	testSHA256Level  = 1
+	testWalletPrefix = "test-wallet"
+)
+
+// harness is one site whose policy mines for one fake pool.
+type harness struct {
+	t     *testing.T
+	impl  *Impl
+	cfg   *config.Monero
+	store store.Interface
+	pool  *stratumtest.Pool
+	conn  *stratumtest.Conn
+}
+
+func newTestImpl(t *testing.T) *Impl {
+	t.Helper()
+	return newImpl(t.Context(), newTestVerifier(t, 2, 2))
+}
+
+// newHarness starts a pool session that logs in with job and waits until the
+// site would hand out mining work for it.
+func newHarness(t *testing.T, impl *Impl, job stratumtest.Job, extensions ...string) *harness {
+	t.Helper()
+
+	pool := stratumtest.New(t)
+	h := &harness{
+		t:    t,
+		impl: impl,
+		cfg: &config.Monero{
+			Pool:               pool.Addr(),
+			Wallet:             testWalletPrefix,
+			FallbackDifficulty: new(testSHA256Level),
+		},
+		store: memory.New(t.Context()),
+		pool:  pool,
+	}
+
+	p := impl.pool(h.cfg)
+	h.conn = pool.Accept(t)
+	h.conn.Login(t, job, extensions...)
+	h.waitFor("the job to be ready to hand out", func() bool {
+		cur, ok := p.client.Current()
+		return ok && cur.ID == job.JobID && impl.verifier.ready(cur.SeedHash)
+	})
+	return h
+}
+
+func (h *harness) waitFor(what string, cond func() bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(time.Minute)
+	for !cond() {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func rule() *policy.Bot {
+	return &policy.Bot{Challenge: &config.ChallengeRules{Algorithm: config.MoneroAlgorithm, Difficulty: testDifficulty}}
+}
+
+var pageDataRE = regexp.MustCompile(`(?s)<script[^>]*id="anubis_monero"[^>]*>(.*?)</script>`)
+
+type issued struct {
+	challenge *chall.Challenge
+	html      string
+	header    http.Header
+	data      pageData
+}
+
+func (h *harness) issue() issued {
+	h.t.Helper()
+
+	c := challengetest.New(h.t)
+	c.Method = config.MoneroAlgorithm
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	comp, err := h.impl.Issue(w, r, slog.New(slog.DiscardHandler), &chall.IssueInput{
+		Rule:      rule(),
+		Challenge: c,
+		Store:     h.store,
+		Monero:    h.cfg,
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	var sb strings.Builder
+	if err := comp.Render(h.t.Context(), &sb); err != nil {
+		h.t.Fatal(err)
+	}
+
+	m := pageDataRE.FindStringSubmatch(sb.String())
+	if m == nil {
+		h.t.Fatal("page has no anubis_monero data")
+	}
+	var data pageData
+	if err := json.Unmarshal([]byte(m[1]), &data); err != nil {
+		h.t.Fatal(err)
+	}
+	return issued{challenge: c, html: sb.String(), header: w.Header(), data: data}
+}
+
+// mine searches the visitor's nonce range like the browser does, for a hash
+// that meets the difficulty (or, with meets false, one that doesn't).
+func (h *harness) mine(work *miningWork, meets bool) (nonce, hash string) {
+	h.t.Helper()
+	if work == nil {
+		h.t.Fatal("no mining work was issued")
+	}
+
+	blob, err := hex.DecodeString(work.Blob)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var seed [32]byte
+	if _, err := hex.Decode(seed[:], []byte(work.Seed)); err != nil {
+		h.t.Fatal(err)
+	}
+
+	for low := range 1 << 16 {
+		blob[stratum.NonceOffset] = byte(low)
+		blob[stratum.NonceOffset+1] = byte(low >> 8)
+		got, err := h.impl.verifier.hash(h.t.Context(), seed, blob)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		if meetsDifficulty(got, work.Difficulty) == meets {
+			return hex.EncodeToString(blob[stratum.NonceOffset:stratum.NonceEnd]), hex.EncodeToString(got[:])
+		}
+	}
+	h.t.Fatal("searched the whole nonce range")
+	return "", ""
+}
+
+func (h *harness) validate(c *chall.Challenge, form map[string]string) error {
+	h.t.Helper()
+
+	q := url.Values{}
+	for k, v := range form {
+		q.Set(k, v)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/?"+q.Encode(), nil)
+	return h.impl.Validate(r, slog.New(slog.DiscardHandler), &chall.ValidateInput{
+		Rule:      rule(),
+		Challenge: c,
+		Store:     h.store,
+		Monero:    h.cfg,
+	})
+}
+
+func shareForm(nonce, hash string) map[string]string {
+	return map[string]string{"proof": proofShare, "nonce": nonce, "hash": hash, "elapsedTime": "1234"}
+}
+
+// solveSHA256 solves the standard challenge the way web/js/worker/sha256.ts does.
+func solveSHA256(c *chall.Challenge, difficulty int) map[string]string {
+	prefix := strings.Repeat("0", difficulty)
+	for nonce := 0; ; nonce++ {
+		sum := sha256.Sum256([]byte(c.RandomData + strconv.Itoa(nonce)))
+		if response := hex.EncodeToString(sum[:]); strings.HasPrefix(response, prefix) {
+			return map[string]string{"proof": proofSHA256, "nonce": strconv.Itoa(nonce), "response": response, "elapsedTime": "1234"}
+		}
+	}
+}
+
+func wantFailed(t *testing.T, err, reason error) {
+	t.Helper()
+	if !errors.Is(err, chall.ErrFailed) || !errors.Is(err, reason) {
+		t.Fatalf("want a failed challenge because %v, got: %v", reason, err)
+	}
+}
+
+func TestImpl(t *testing.T) {
+	impl := newTestImpl(t)
+
+	t.Run("consent page", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		got := h.issue()
+
+		if got.data.Mining == nil {
+			t.Fatal("no mining work on the page")
+		}
+		for _, want := range []string{`id="monero-agree"`, `id="monero-decline"`, "256 MB", "owner of this site"} {
+			if !strings.Contains(got.html, want) {
+				t.Errorf("page is missing %q", want)
+			}
+		}
+		if strings.Contains(strings.ToLower(got.html), "randomx.mjs") {
+			t.Error("the page itself references the RandomX worker")
+		}
+		if got.header.Get("Cross-Origin-Opener-Policy") != "same-origin" || got.header.Get("Cross-Origin-Embedder-Policy") != "credentialless" {
+			t.Errorf("page is not cross-origin isolated: %v", got.header)
+		}
+		if got.data.SHA256Difficulty != testSHA256Level {
+			t.Errorf("fallback difficulty is %d, want %d", got.data.SHA256Difficulty, testSHA256Level)
+		}
+	})
+
+	t.Run("good share below the pool target is accepted and not submitted", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		got := h.issue()
+
+		nonce, hash := h.mine(got.data.Mining, true)
+		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+			t.Fatal(err)
+		}
+		h.conn.ExpectSilence(t, 200*time.Millisecond)
+	})
+
+	t.Run("good share that meets the pool target is submitted", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+		got := h.issue()
+
+		nonce, hash := h.mine(got.data.Mining, true)
+		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+			t.Fatal(err)
+		}
+		sub := h.conn.ExpectSubmit(t)
+		if sub.JobID != "1" || sub.Nonce != nonce || sub.Result != hash {
+			t.Errorf("submitted %+v, want job 1, nonce %s, hash %s", sub, nonce, hash)
+		}
+	})
+
+	t.Run("stale job lets the visitor in without submitting", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+		got := h.issue()
+
+		h.conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.EasyTarget))
+		h.waitFor("job 2", func() bool {
+			cur, ok := impl.pool(h.cfg).client.Current()
+			return ok && cur.ID == "2"
+		})
+
+		nonce, hash := h.mine(got.data.Mining, true)
+		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+			t.Fatal(err)
+		}
+		h.conn.ExpectSilence(t, 200*time.Millisecond)
+	})
+
+	t.Run("replayed share is rejected", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		got := h.issue()
+
+		nonce, hash := h.mine(got.data.Mining, true)
+		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+			t.Fatal(err)
+		}
+		wantFailed(t, h.validate(got.challenge, shareForm(nonce, hash)), ErrNoAssignment)
+	})
+
+	t.Run("share from another visitor's range is rejected", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		first, second := h.issue(), h.issue()
+		if first.data.Mining.Blob == second.data.Mining.Blob {
+			t.Fatal("two visitors got the same nonce range")
+		}
+
+		nonce, hash := h.mine(first.data.Mining, true)
+		wantFailed(t, h.validate(second.challenge, shareForm(nonce, hash)), ErrWrongSlot)
+	})
+
+	t.Run("forged hash is rejected", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		got := h.issue()
+
+		nonce, _ := h.mine(got.data.Mining, false)
+		forged := strings.Repeat("ab", 24) + strings.Repeat("00", 8) // meets any difficulty
+		wantFailed(t, h.validate(got.challenge, shareForm(nonce, forged)), ErrForgedHash)
+	})
+
+	t.Run("hash below the difficulty is rejected", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		got := h.issue()
+
+		nonce, hash := h.mine(got.data.Mining, false)
+		wantFailed(t, h.validate(got.challenge, shareForm(nonce, hash)), ErrLowDifficulty)
+	})
+
+	t.Run("declining uses the standard check at the fallback difficulty", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		got := h.issue()
+
+		if err := h.validate(got.challenge, solveSHA256(got.challenge, testSHA256Level)); err != nil {
+			t.Fatal(err)
+		}
+
+		// A response below the fallback difficulty fails.
+		unsolved := h.issue()
+		for nonce := 0; ; nonce++ {
+			sum := sha256.Sum256([]byte(unsolved.challenge.RandomData + strconv.Itoa(nonce)))
+			response := hex.EncodeToString(sum[:])
+			if strings.HasPrefix(response, "0") {
+				continue
+			}
+			form := map[string]string{"proof": proofSHA256, "nonce": strconv.Itoa(nonce), "response": response, "elapsedTime": "1"}
+			if err := h.validate(unsolved.challenge, form); !errors.Is(err, chall.ErrFailed) {
+				t.Fatalf("want a failed challenge, got %v", err)
+			}
+			break
+		}
+	})
+
+	t.Run("pool down means the standard check only", func(t *testing.T) {
+		pool := stratumtest.New(t)
+		pool.Close()
+		h := &harness{
+			t:     t,
+			impl:  impl,
+			cfg:   &config.Monero{Pool: pool.Addr(), Wallet: testWalletPrefix, FallbackDifficulty: new(testSHA256Level)},
+			store: memory.New(t.Context()),
+		}
+
+		got := h.issue()
+		if got.data.Mining != nil {
+			t.Fatal("mining work was issued without a pool")
+		}
+		if strings.Contains(got.html, `id="monero-agree"`) {
+			t.Error("the page asks to mine without a pool")
+		}
+
+		wantFailed(t, h.validate(got.challenge, shareForm("00000000", strings.Repeat("00", 32))), ErrNoAssignment)
+		if err := h.validate(got.challenge, solveSHA256(got.challenge, testSHA256Level)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("all nonce ranges taken means the standard check", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget), "nicehash")
+
+		blobs := map[string]bool{}
+		for range 256 {
+			got := h.issue()
+			if got.data.Mining == nil {
+				t.Fatal("ran out of nonce ranges early")
+			}
+			blob := mustHex(got.data.Mining.Blob)
+			if blob[stratum.NonceOffset+3] != 0 {
+				t.Fatal("the slot overwrote the byte that nicehash pools reserve")
+			}
+			blobs[got.data.Mining.Blob] = true
+		}
+		if len(blobs) != 256 {
+			t.Errorf("got %d distinct ranges, want 256", len(blobs))
+		}
+		if got := h.issue(); got.data.Mining != nil {
+			t.Error("issued a 257th nicehash range")
+		}
+
+		// A new job brings new ranges.
+		h.conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.HardTarget))
+		h.waitFor("job 2", func() bool {
+			cur, ok := impl.pool(h.cfg).client.Current()
+			return ok && cur.ID == "2"
+		})
+		if got := h.issue(); got.data.Mining == nil {
+			t.Error("no mining work after a new job")
+		}
+	})
+
+	t.Run("malformed proofs are rejected", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		got := h.issue()
+
+		for _, tt := range []struct {
+			name string
+			form map[string]string
+			err  error
+		}{
+			{"no proof kind", map[string]string{"nonce": "00000000"}, chall.ErrInvalidFormat},
+			{"unknown proof kind", map[string]string{"proof": "trust-me"}, chall.ErrInvalidFormat},
+			{"short nonce", shareForm("000000", strings.Repeat("00", 32)), chall.ErrInvalidFormat},
+			{"nonce not hex", shareForm("0000000g", strings.Repeat("00", 32)), chall.ErrInvalidFormat},
+			{"short hash", shareForm("00000000", "00"), chall.ErrInvalidFormat},
+			{"missing hash", map[string]string{"proof": proofShare, "nonce": "00000000", "elapsedTime": "1"}, chall.ErrMissingField},
+			{"bad elapsed time", map[string]string{"proof": proofShare, "nonce": "00000000", "hash": strings.Repeat("00", 32), "elapsedTime": "NaN"}, chall.ErrInvalidFormat},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				if err := h.validate(got.challenge, tt.form); !errors.Is(err, tt.err) {
+					t.Fatalf("want %v, got %v", tt.err, err)
+				}
+			})
+		}
+
+		// None of those used up the visitor's work.
+		nonce, hash := h.mine(got.data.Mining, true)
+		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("servers sharing a pool share one session and its ranges", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+		twin := &harness{t: t, impl: impl, cfg: &config.Monero{Pool: h.cfg.Pool, Wallet: h.cfg.Wallet, FallbackDifficulty: h.cfg.FallbackDifficulty}, store: h.store}
+
+		a, b := h.issue(), twin.issue()
+		if a.data.Mining == nil || b.data.Mining == nil {
+			t.Fatal("no mining work")
+		}
+		if a.data.Mining.Blob == b.data.Mining.Blob {
+			t.Error("two servers on one pool handed out the same range")
+		}
+	})
+}
+
+func TestIssueWithoutConfig(t *testing.T) {
+	impl := newTestImpl(t)
+	_, err := impl.Issue(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), slog.New(slog.DiscardHandler), &chall.IssueInput{
+		Rule:      rule(),
+		Challenge: challengetest.New(t),
+		Store:     memory.New(t.Context()),
+	})
+	if !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("want ErrNotConfigured, got %v", err)
+	}
+}
+
+// The monero strings exist only in English. Visitors who ask for another
+// language, or sites that force one, must still read the consent text and not
+// raw message IDs.
+func TestConsentFallsBackToEnglish(t *testing.T) {
+	forced := func(lang string) *localization.SimpleLocalizer {
+		return &localization.SimpleLocalizer{Localizer: localization.NewLocalizationService().GetLocalizer(lang)}
+	}
+	fromHeader := func(lang string) *localization.SimpleLocalizer {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Accept-Language", lang)
+		return localization.GetLocalizer(r)
+	}
+
+	for _, tt := range []struct {
+		name string
+		loc  *localization.SimpleLocalizer
+	}{
+		{"Accept-Language de", fromHeader("de")},
+		{"Accept-Language ja", fromHeader("ja")},
+		{"forced fr", forced("fr")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := pageData{Mining: &miningWork{Difficulty: testDifficulty}, Strings: scriptStrings(tt.loc)}
+			var sb strings.Builder
+			if err := page(tt.loc, data, 15).Render(t.Context(), &sb); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"Mine Monero for this site?", "about 15 seconds", "Use the standard check"} {
+				if !strings.Contains(sb.String(), want) {
+					t.Errorf("page is missing %q", want)
+				}
+			}
+			for key, msg := range data.Strings {
+				if msg == key {
+					t.Errorf("script string %s is not localized", key)
+				}
+			}
+		})
+	}
+}
+
+func TestEstimateSeconds(t *testing.T) {
+	for _, tt := range []struct{ difficulty, want int }{
+		{0, 5},
+		{9, 10},
+		{12, 55},
+	} {
+		t.Run(fmt.Sprint(tt.difficulty), func(t *testing.T) {
+			if got := estimateSeconds(tt.difficulty); got != tt.want {
+				t.Errorf("got %d, want %d", got, tt.want)
+			}
+		})
+	}
+}

@@ -1,0 +1,82 @@
+package monero
+
+import (
+	"github.com/TecharoHQ/anubis"
+	"github.com/TecharoHQ/anubis/lib/challenge/challengepage"
+	"github.com/TecharoHQ/anubis/lib/localization"
+)
+
+templ page(localizer *localization.SimpleLocalizer, data pageData, seconds int) {
+	<style>
+		.monero-consent {
+			max-width: 36rem;
+			margin: 0 auto 1rem;
+			text-align: left;
+		}
+
+		.monero-choices {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 1rem;
+			justify-content: center;
+			margin: 1.5rem 0;
+		}
+
+		.monero-button {
+			flex: 1 1 12rem;
+			max-width: 16rem;
+			min-height: 3rem;
+			padding: 0.5rem 1rem;
+			font: inherit;
+			font-weight: bold;
+			color: #fff;
+			background: #b16286;
+			border: 2px solid #b16286;
+			border-radius: 1rem;
+			cursor: pointer;
+		}
+
+		.monero-button:focus-visible {
+			outline: 4px solid #b16286;
+			outline-offset: 2px;
+		}
+
+		.monero-button:disabled {
+			cursor: wait;
+			opacity: 0.6;
+		}
+	</style>
+	<div class="centered-div">
+		<img id="image" alt="" style="width:100%;max-width:256px;" src={ anubis.BasePrefix + "/.within.website/x/cmd/anubis/static/img/pensive.webp?cacheBuster=" + anubis.Version }/>
+		<img alt="" style="display:none;" src={ anubis.BasePrefix + "/.within.website/x/cmd/anubis/static/img/happy.webp?cacheBuster=" + anubis.Version }/>
+		if data.Mining != nil {
+			<section id="monero-consent" class="monero-consent" aria-labelledby="monero-consent-title">
+				<h2 id="monero-consent-title">{ localizer.T("monero_consent_title") }</h2>
+				<p>{ localizer.T("monero_consent_what") }</p>
+				<p>{ localizer.TData("monero_consent_cost", map[string]any{"Seconds": seconds}) }</p>
+				<p>{ localizer.T("monero_consent_choice") }</p>
+				<div class="monero-choices">
+					<button type="button" id="monero-agree" class="monero-button" disabled>{ localizer.T("monero_agree") }</button>
+					<button type="button" id="monero-decline" class="monero-button" disabled>{ localizer.T("monero_decline") }</button>
+				</div>
+			</section>
+			<p id="status" tabindex="-1" aria-live="polite"></p>
+		} else {
+			<p id="status" tabindex="-1" aria-live="polite">{ localizer.T("loading") }</p>
+		}
+		<button type="button" id="monero-stop" class="monero-button" hidden>{ localizer.T("monero_stop") }</button>
+		<p id="anubis-script-error" style="display:none;">{ localizer.T("script_load_error") }</p>
+		<script id="anubis-main" defer type="module" src={ anubis.BasePrefix + "/.within.website/x/cmd/anubis/static/js/monero.mjs?cacheBuster=" + anubis.Version }></script>
+		@challengepage.Bootstrap()
+		<div id="progress" role="progressbar" aria-labelledby="status">
+			<div class="bar-inner"></div>
+		</div>
+		@challengepage.Explanation(localizer)
+		<noscript>
+			<p>
+				{ localizer.T("javascript_required") }
+			</p>
+		</noscript>
+		@templ.JSONScript("anubis_monero", data)
+	</div>
+}

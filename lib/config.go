@@ -21,6 +21,7 @@ import (
 	"github.com/TecharoHQ/anubis/internal/ogtags"
 	"github.com/TecharoHQ/anubis/lib/challenge"
 	"github.com/TecharoHQ/anubis/lib/challenge/extension"
+	"github.com/TecharoHQ/anubis/lib/challenge/monero"
 	"github.com/TecharoHQ/anubis/lib/config"
 	"github.com/TecharoHQ/anubis/lib/localization"
 	"github.com/TecharoHQ/anubis/lib/policy"
@@ -148,6 +149,10 @@ func New(opts Options) (*Server, error) {
 			return nil, fmt.Errorf("lib: can't generate private key: %v", err)
 		}
 		opts.ED25519PrivateKey = priv
+	}
+
+	if opts.Policy.Monero != nil {
+		monero.Start(opts.Policy.Monero)
 	}
 
 	anubis.BasePrefix = strings.TrimRight(opts.BasePrefix, "/")

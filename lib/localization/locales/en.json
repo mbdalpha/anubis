@@ -60,5 +60,18 @@
   "js_finished_reading": "I've finished reading, continue →",
   "js_calculation_error": "Calculation error!",
   "js_calculation_error_msg": "Failed to calculate challenge:",
-  "script_load_error": "Anubis could not load its JavaScript. The server may be overloaded. Please reload the page to try again."
+  "script_load_error": "Anubis could not load its JavaScript. The server may be overloaded. Please reload the page to try again.",
+  "monero_consent_title": "Mine Monero for this site?",
+  "monero_consent_what": "Instead of the standard check, your browser can mine a small amount of Monero, a cryptocurrency. Any money it makes goes to the owner of this site, not to you.",
+  "monero_consent_cost": "Mining uses your processor and battery. It usually takes about {{.Seconds}} seconds and needs about 256 MB of memory. It stops as soon as the check passes, when you press Stop, or when you leave this page.",
+  "monero_consent_choice": "If you would rather not mine, use the standard check. You get the same access either way.",
+  "monero_agree": "Mine Monero",
+  "monero_decline": "Use the standard check",
+  "monero_stop": "Stop mining",
+  "monero_preparing": "Preparing the miner...",
+  "monero_mining": "Mining. Hashes per second:",
+  "monero_standard_check": "Running the standard check...",
+  "monero_stopped": "Mining stopped.",
+  "monero_out_of_memory": "Your browser does not have enough memory to mine.",
+  "monero_failed": "Mining did not work in this browser."
 }

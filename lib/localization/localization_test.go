@@ -136,7 +136,7 @@ func TestComprehensiveTranslations(t *testing.T) {
 			}
 			for _, key := range keys {
 				t.Run(key, func(t *testing.T) {
-					if result := sl.T(key); result == "" {
+					if result := sl.T(key); result == "" || result == key {
 						t.Error("key not defined")
 					}
 				})

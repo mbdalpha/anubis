@@ -3,6 +3,7 @@ package localization
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -118,12 +119,19 @@ type SimpleLocalizer struct {
 
 // T provides a concise way to localize messages
 func (sl *SimpleLocalizer) T(messageID string) string {
-	s, err := sl.Localizer.Localize(&i18n.LocalizeConfig{MessageID: messageID})
-	if err == nil {
-		return s
-	} else {
+	return sl.TData(messageID, nil)
+}
+
+// TData localizes a message with template fields, such as {{.Seconds}}. A
+// message missing from the visitor's language comes out in English: go-i18n
+// returns the English text along with MessageNotFoundErr.
+func (sl *SimpleLocalizer) TData(messageID string, data map[string]any) string {
+	s, err := sl.Localizer.Localize(&i18n.LocalizeConfig{MessageID: messageID, TemplateData: data})
+	var notFound *i18n.MessageNotFoundErr
+	if err != nil && (s == "" || !errors.As(err, &notFound)) {
 		return messageID
 	}
+	return s
 }
 
 // Get the language that is used by the localizer by retrieving a well-known string that is required to be present
