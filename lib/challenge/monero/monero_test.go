@@ -554,7 +554,7 @@ func TestConsentFallsBackToEnglish(t *testing.T) {
 			if err := page(tt.loc, data, 15).Render(t.Context(), &sb); err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"Mine Monero for this site?", "about 15 seconds", "Use the standard check"} {
+			for _, want := range []string{"Mine Monero for this site?", "about 15 seconds", "phones, can take much longer", "Use the standard check"} {
 				if !strings.Contains(sb.String(), want) {
 					t.Errorf("page is missing %q", want)
 				}

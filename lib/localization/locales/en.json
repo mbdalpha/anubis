@@ -63,7 +63,7 @@
   "script_load_error": "Anubis could not load its JavaScript. The server may be overloaded. Please reload the page to try again.",
   "monero_consent_title": "Mine Monero for this site?",
   "monero_consent_what": "Instead of the standard check, your browser can mine a small amount of Monero, a cryptocurrency. Any money it makes goes to the owner of this site, not to you.",
-  "monero_consent_cost": "Mining uses your processor and battery. It usually takes about {{.Seconds}} seconds and needs about 256 MB of memory. It stops as soon as the check passes, when you press Stop, or when you leave this page.",
+  "monero_consent_cost": "Mining uses your processor and battery and needs about 256 MB of memory. On a fast desktop computer it takes about {{.Seconds}} seconds. Slower devices, such as phones, can take much longer. It stops as soon as the check passes, when you press Stop, or when you leave this page.",
   "monero_consent_choice": "If you would rather not mine, use the standard check. You get the same access either way.",
   "monero_agree": "Mine Monero",
   "monero_decline": "Use the standard check",
