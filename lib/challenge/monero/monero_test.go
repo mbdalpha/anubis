@@ -493,8 +493,9 @@ func TestConsentFallsBackToEnglish(t *testing.T) {
 func TestEstimateSeconds(t *testing.T) {
 	for _, tt := range []struct{ difficulty, want int }{
 		{0, 5},
-		{9, 10},
-		{12, 55},
+		{8, 20},
+		{9, 40},
+		{12, 295},
 	} {
 		t.Run(fmt.Sprint(tt.difficulty), func(t *testing.T) {
 			if got := estimateSeconds(tt.difficulty); got != tt.want {

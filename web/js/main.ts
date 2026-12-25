@@ -1,6 +1,7 @@
 import { waitForExtensions } from "@lib/extensions";
 import algorithms from "./algorithms";
 import { fetchWithBackoff } from "./lib/backoff";
+import { getRedirectUrl } from "@lib/redirect";
 import { g, u, j } from "@lib/xeact.mjs";
 
 // Tell the inline bootstrap in the challenge page that this script made it off
@@ -53,18 +54,6 @@ const loadTranslations = async (
     }
     return {};
   }
-};
-
-const getRedirectUrl = (): string | null => {
-  const publicUrl = j("anubis_public_url");
-  if (publicUrl === null) {
-    return "/";
-  }
-  if (publicUrl && window.location.href.startsWith(publicUrl)) {
-    const urlParams = new URLSearchParams(window.location.search);
-    return urlParams.get("redir");
-  }
-  return window.location.href;
 };
 
 let translations: Record<string, string> = {};

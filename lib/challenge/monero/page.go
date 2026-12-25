@@ -6,11 +6,14 @@ import (
 	"github.com/TecharoHQ/anubis/lib/localization"
 )
 
-// The consent page tells visitors roughly how long mining takes. These are
-// estimates for a single browser worker, which is the slowest case.
+// The consent page tells visitors roughly how long mining takes, for a single
+// browser worker, which is the slowest case. The numbers were measured in
+// headless Chromium 159 on a Ryzen 9 3900X (lib/challenge/monero/browser_test.go
+// with BROWSER_CORES=2): 13.8 hashes per second, and 0.8 seconds from agreeing
+// to the first hash. Four workers on the same machine reached 34.9.
 const (
-	estimatedHashRate     = 80.0 // hashes per second
-	estimatedSetupSeconds = 3.0  // building the 256 MiB RandomX cache
+	estimatedHashRate     = 14.0 // hashes per second
+	estimatedSetupSeconds = 1.0  // fetching the worker and building the cache
 )
 
 // estimateSeconds rounds the expected time for 2^difficulty hashes up to the

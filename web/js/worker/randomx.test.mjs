@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
+import { build } from "esbuild";
 
 // The package's exports map only names its Node builds, so find the browser
 // build next to them.
@@ -51,4 +52,66 @@ test("mainnet share hashes the same as on the server", () => {
     Buffer.from(hash).toString("hex"),
     "811164b01ae9b50187db2b220df874d677c670f1b2463681c75a431a01000000",
   );
+});
+
+test("meetsDifficulty matches the server's rule", async () => {
+  const result = await build({
+    stdin: {
+      contents: 'export { meetsDifficulty } from "@lib/miner";',
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    format: "esm",
+    write: false,
+  });
+  const { meetsDifficulty } = await import(
+    `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
+  );
+
+  const tail = (...bytes) => {
+    const hash = new Uint8Array(32);
+    hash.set(bytes, 24);
+    return hash;
+  };
+  const share = fromHex(
+    "811164b01ae9b50187db2b220df874d677c670f1b2463681c75a431a01000000",
+  );
+
+  for (const [name, hash, n, want] of [
+    [
+      "zero difficulty takes anything",
+      tail(255, 255, 255, 255, 255, 255, 255, 255),
+      0,
+      true,
+    ],
+    [
+      "top bit set fails difficulty 1",
+      tail(0, 0, 0, 0, 0, 0, 0, 0x80),
+      1,
+      false,
+    ],
+    [
+      "top bit clear meets difficulty 1",
+      tail(255, 255, 255, 255, 255, 255, 255, 0x7f),
+      1,
+      true,
+    ],
+    [
+      "top byte zero meets difficulty 8",
+      tail(255, 255, 255, 255, 255, 255, 255, 0),
+      8,
+      true,
+    ],
+    [
+      "top byte zero fails difficulty 9",
+      tail(255, 255, 255, 255, 255, 255, 0x80, 0),
+      9,
+      false,
+    ],
+    ["difficulty 64 needs an all-zero tail", tail(1), 64, false],
+    ["mainnet share meets 31", share, 31, true],
+    ["mainnet share fails 32", share, 32, false],
+  ]) {
+    assert.equal(meetsDifficulty(hash, n), want, name);
+  }
 });

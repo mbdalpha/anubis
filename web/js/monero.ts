@@ -1,0 +1,178 @@
+// Challenge page for the monero method. The visitor chooses between mining
+// Monero for the site owner and the standard SHA-256 check. Nothing
+// RandomX-related is fetched or run until the visitor presses agree.
+
+import fast from "./algorithms/fast";
+import { getRedirectUrl } from "@lib/redirect";
+import { g, j, u } from "@lib/xeact.mjs";
+import { MinerError, MiningWork, Share, mine, minerThreads } from "@lib/miner";
+
+declare global {
+  interface Window {
+    __anubisBooted?: boolean;
+  }
+}
+
+interface PageData {
+  mining: MiningWork | null;
+  sha256Difficulty: number;
+  strings: Record<string, string>;
+}
+
+type Choice = "mine" | "standard";
+
+const alreadyBooted = window.__anubisBooted === true;
+window.__anubisBooted = true;
+
+const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
+
+(async () => {
+  if (alreadyBooted) {
+    return;
+  }
+
+  const data = j("anubis_monero") as PageData;
+  const { challenge } = j("anubis_challenge");
+  const basePrefix: string = j("anubis_base_prefix");
+  const version: string = j("anubis_version");
+  const t = (key: string): string => data.strings[key] || key;
+
+  const status = byID<HTMLParagraphElement>("status");
+  const progress = byID<HTMLDivElement>("progress");
+  const bar = progress.firstElementChild as HTMLDivElement;
+  const stop = byID<HTMLButtonElement>("monero-stop");
+
+  const setProgress = (percent: number) => {
+    progress.setAttribute("aria-valuenow", `${Math.round(percent)}`);
+    bar.style.width = `${percent}%`;
+  };
+
+  // Probability that a solution would have shown up by now, eased so the bar
+  // moves early, like the standard challenge's bar.
+  const showProgress = (tries: number, likelihood: number) => {
+    const notYet = Math.pow(1 - likelihood, tries);
+    setProgress((1 - notYet * notYet) * 100);
+  };
+
+  const pass = (params: Record<string, string>) => {
+    window.location.replace(
+      u(`${basePrefix}/.within.website/x/cmd/anubis/api/pass-challenge`, {
+        id: challenge.id,
+        redir: getRedirectUrl() ?? "/",
+        ...params,
+      }),
+    );
+  };
+
+  const runStandardCheck = async (notice: string | null) => {
+    status.textContent = [notice, t("monero_standard_check")]
+      .filter(Boolean)
+      .join(" ");
+    progress.style.display = "inline-block";
+    setProgress(0);
+
+    const t0 = Date.now();
+    const likelihood = Math.pow(16, -data.sha256Difficulty);
+    try {
+      const { hash, nonce } = await fast(
+        { basePrefix, version, algorithm: "fast" },
+        challenge.randomData,
+        data.sha256Difficulty,
+        null,
+        (tries) => showProgress(Number(tries), likelihood),
+      );
+      pass({
+        proof: "sha256",
+        response: hash,
+        nonce: `${nonce}`,
+        elapsedTime: `${Date.now() - t0}`,
+      });
+    } catch (err) {
+      status.textContent = `${t("js_calculation_error_msg")} ${err}`;
+    }
+  };
+
+  if (data.mining === null) {
+    await runStandardCheck(null);
+    return;
+  }
+  const work = data.mining;
+
+  const consent = byID<HTMLElement>("monero-consent");
+  const agree = byID<HTMLButtonElement>("monero-agree");
+  const decline = byID<HTMLButtonElement>("monero-decline");
+
+  const choice = await new Promise<Choice>((resolve) => {
+    agree.onclick = () => resolve("mine");
+    decline.onclick = () => resolve("standard");
+    agree.disabled = false;
+    decline.disabled = false;
+  });
+
+  // The pressed button is about to disappear; move focus to where the page
+  // reports what happens next.
+  consent.hidden = true;
+  if (choice === "standard") {
+    status.focus();
+    await runStandardCheck(null);
+    return;
+  }
+
+  const controller = new AbortController();
+  stop.onclick = () => controller.abort();
+  stop.hidden = false;
+  stop.focus();
+  window.addEventListener("pagehide", () => controller.abort());
+
+  status.textContent = t("monero_preparing");
+  progress.style.display = "inline-block";
+  setProgress(0);
+
+  const threads = minerThreads();
+  console.debug(`anubis: mining with ${threads} workers`);
+  const t0 = Date.now();
+  const likelihood = Math.pow(2, -work.difficulty);
+  // The rate leaves out building the cache, which happens once.
+  let firstReport = 0;
+  let firstHashes = 0;
+  let share: Share;
+  try {
+    share = await mine({
+      workerURL: `${basePrefix}/.within.website/x/cmd/anubis/static/js/worker/randomx.mjs?cacheBuster=${version}`,
+      work,
+      threads,
+      signal: controller.signal,
+      onProgress: (hashes) => {
+        const now = Date.now();
+        if (firstReport === 0) {
+          firstReport = now;
+          firstHashes = hashes;
+        }
+        const seconds = (now - firstReport) / 1000;
+        const rate = seconds > 0 ? (hashes - firstHashes) / seconds : 0;
+        status.textContent = `${t("monero_mining")} ${rate.toFixed(1)}`;
+        showProgress(hashes, likelihood);
+      },
+    });
+  } catch (err) {
+    stop.hidden = true;
+    status.focus();
+    let notice = t("monero_failed");
+    if (controller.signal.aborted) {
+      notice = t("monero_stopped");
+    } else if (err instanceof MinerError && err.kind === "memory") {
+      notice = t("monero_out_of_memory");
+    }
+    console.warn("anubis: mining stopped", err);
+    await runStandardCheck(notice);
+    return;
+  }
+
+  stop.hidden = true;
+  pass({
+    proof: "share",
+    nonce: share.nonce,
+    hash: share.hash,
+    elapsedTime: `${Date.now() - t0}`,
+  });
+})();
