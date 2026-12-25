@@ -287,6 +287,32 @@ func TestVerifierSeedFlood(t *testing.T) {
 		}
 	})
 
+	// Two pools on different seeds: the second pool's seed waits while the
+	// builder rests, and the first pool's next job must not cancel it.
+	t.Run("a known seed leaves another pool's waiting seed alone", func(t *testing.T) {
+		v, f := newFakeVerifier(t, 2, 2, 16)
+		f.buildTime = 200 * time.Millisecond
+		v.prepare(seedN(1))
+		waitReady(t, v, seedN(1))
+
+		v.prepare(seedN(2))
+		v.prepare(seedN(1))
+
+		deadline := time.Now().Add(10 * time.Second)
+		for !v.ready(seedN(2)) {
+			if time.Now().After(deadline) {
+				t.Fatal("the second pool's seed was never built")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !v.ready(seedN(1)) {
+			t.Error("the first pool's seed was evicted")
+		}
+		if _, maxLive := f.report(); maxLive > 2 {
+			t.Errorf("%d caches were allocated at once, want at most 2", maxLive)
+		}
+	})
+
 	t.Run("builds leave the CPU idle nine tenths of the time", func(t *testing.T) {
 		v, f := newFakeVerifier(t, 2, 2, 16)
 		f.buildTime = 20 * time.Millisecond

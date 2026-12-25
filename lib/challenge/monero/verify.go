@@ -63,8 +63,9 @@ func newVerifier(maxSeeds, concurrency, waiting int) *verifier {
 	}
 }
 
-// prepare asks for seed's cache. A seed that is built or being built stays.
-// Any other seed replaces the one waiting to be built, which is never built.
+// prepare asks for seed's cache. A seed that is built or being built stays,
+// and leaves the seed waiting to be built alone: another pool may need it. Any
+// other seed replaces the one waiting to be built, which is never built.
 func (v *verifier) prepare(seed [32]byte) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -72,11 +73,9 @@ func (v *verifier) prepare(seed [32]byte) {
 	if i := v.index(seed); i >= 0 {
 		sc := v.seeds[i]
 		v.seeds = slices.Insert(slices.Delete(v.seeds, i, i+1), 0, sc)
-		v.pending = nil
 		return
 	}
 	if v.building != nil && *v.building == seed {
-		v.pending = nil
 		return
 	}
 
