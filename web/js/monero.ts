@@ -3,6 +3,7 @@
 // RandomX-related is fetched or run until the visitor presses agree.
 
 import fast from "./algorithms/fast";
+import { waitForExtensions } from "@lib/extensions";
 import { getRedirectUrl } from "@lib/redirect";
 import { g, j, u } from "@lib/xeact.mjs";
 import { MinerError, MiningWork, Share, mine, minerThreads } from "@lib/miner";
@@ -54,14 +55,37 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
     setProgress((1 - notYet * notYet) * 100);
   };
 
-  const pass = (params: Record<string, string>) => {
-    window.location.replace(
-      u(`${basePrefix}/.within.website/x/cmd/anubis/api/pass-challenge`, {
-        id: challenge.id,
-        redir: getRedirectUrl() ?? "/",
-        ...params,
-      }),
-    );
+  const passURL = (params: Record<string, string>) =>
+    u(`${basePrefix}/.within.website/x/cmd/anubis/api/pass-challenge`, {
+      id: challenge.id,
+      redir: getRedirectUrl() ?? "/",
+      ...params,
+    });
+
+  // The share goes out with fetch, so the page is still here if the server
+  // can't use it. A pass comes back as the redirect target in JSON. A 503
+  // means the server could not check the share, and anything else that it
+  // turned the share down. Either way the challenge stays open, and the
+  // returned notice says why the standard check runs instead.
+  const passWithShare = async (
+    params: Record<string, string>,
+  ): Promise<string | null> => {
+    await waitForExtensions();
+    try {
+      const resp = await fetch(
+        passURL({ ...params, proof: "share", format: "json" }),
+      );
+      if (resp.ok) {
+        const { redirect } = await resp.json();
+        window.location.replace(redirect);
+        return null;
+      }
+      return resp.status === 503
+        ? t("monero_unavailable")
+        : t("monero_rejected");
+    } catch {
+      return t("monero_unavailable");
+    }
   };
 
   const runStandardCheck = async (notice: string | null) => {
@@ -81,12 +105,16 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
         null,
         (tries) => showProgress(Number(tries), likelihood),
       );
-      pass({
-        proof: "sha256",
-        response: hash,
-        nonce: `${nonce}`,
-        elapsedTime: `${Date.now() - t0}`,
-      });
+      const elapsedTime = `${Date.now() - t0}`;
+      await waitForExtensions();
+      window.location.replace(
+        passURL({
+          proof: "sha256",
+          response: hash,
+          nonce: `${nonce}`,
+          elapsedTime,
+        }),
+      );
     } catch (err) {
       status.textContent = `${t("js_calculation_error_msg")} ${err}`;
     }
@@ -173,10 +201,13 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
   }
 
   stop.hidden = true;
-  pass({
-    proof: "share",
+  const notice = await passWithShare({
     nonce: share.nonce,
     hash: share.hash,
     elapsedTime: `${Date.now() - t0}`,
   });
+  if (notice !== null) {
+    status.focus();
+    await runStandardCheck(notice);
+  }
 })();

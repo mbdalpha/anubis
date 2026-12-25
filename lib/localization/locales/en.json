@@ -73,5 +73,7 @@
   "monero_standard_check": "Running the standard check...",
   "monero_stopped": "Mining stopped.",
   "monero_out_of_memory": "Your browser does not have enough memory to mine.",
-  "monero_failed": "Mining did not work in this browser."
+  "monero_failed": "Mining did not work in this browser.",
+  "monero_unavailable": "The site could not check the mined result right now.",
+  "monero_rejected": "The site did not accept the mined result."
 }

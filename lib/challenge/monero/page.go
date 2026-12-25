@@ -33,6 +33,8 @@ func scriptStrings(loc *localization.SimpleLocalizer) map[string]string {
 		"monero_stopped",
 		"monero_out_of_memory",
 		"monero_failed",
+		"monero_unavailable",
+		"monero_rejected",
 		"js_calculation_error_msg",
 	}
 	out := make(map[string]string, len(keys))
