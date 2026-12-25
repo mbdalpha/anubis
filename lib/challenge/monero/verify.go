@@ -11,7 +11,10 @@ import (
 	"git.gammaspectra.live/P2Pool/go-randomx/v4"
 )
 
-var ErrSeedUnavailable = errors.New("monero: no RandomX cache for this seed hash")
+var (
+	ErrSeedUnavailable = errors.New("monero: no RandomX cache for this seed hash")
+	ErrBusy            = errors.New("monero: too many shares are waiting to be checked")
+)
 
 // restPerBuild is how many times as long as a build took the builder idles
 // before it starts the next one. A pool that keeps changing seeds then costs at
@@ -21,10 +24,12 @@ const restPerBuild = 9
 // verifier recomputes RandomX hashes in light mode. One goroutine builds the
 // caches, one at a time and off the request path. At most maxSeeds caches are
 // allocated at any moment, counting the one being built and any being freed:
-// the least recently requested cache is freed before a build starts.
+// the least recently requested cache is freed before a build starts. A bounded
+// number of hashes may run or wait to run; the rest are turned away at once.
 type verifier struct {
 	newCache buildFunc
 	maxSeeds int
+	admitted chan struct{} // one per hash that runs or waits for a slot
 	slots    chan struct{} // one per hash that may run at once
 
 	mu        sync.Mutex
@@ -46,13 +51,14 @@ type seedCache struct {
 	closed bool
 }
 
-func newVerifier(maxSeeds, concurrency int) *verifier {
+func newVerifier(maxSeeds, concurrency, waiting int) *verifier {
 	return &verifier{
 		// RandomX v1, which Monero uses since hard fork 12. W^X costs a few
 		// mprotect calls per hash and keeps JIT pages from being writable and
 		// executable at once.
 		newCache: buildRandomX(randomx.GetFlags()|randomx.RANDOMX_FLAG_SECURE, concurrency),
 		maxSeeds: maxSeeds,
+		admitted: make(chan struct{}, concurrency+waiting),
 		slots:    make(chan struct{}, concurrency),
 	}
 }
@@ -147,7 +153,8 @@ func (v *verifier) ready(seed [32]byte) bool {
 }
 
 // hash computes the RandomX hash of input under seed. It waits for a free
-// hashing slot until ctx ends.
+// hashing slot until ctx ends, or fails with ErrBusy when too many hashes
+// already wait.
 func (v *verifier) hash(ctx context.Context, seed [32]byte, input []byte) ([32]byte, error) {
 	var out [32]byte
 
@@ -155,6 +162,13 @@ func (v *verifier) hash(ctx context.Context, seed [32]byte, input []byte) ([32]b
 	if sc == nil {
 		return out, ErrSeedUnavailable
 	}
+
+	select {
+	case v.admitted <- struct{}{}:
+	default:
+		return out, ErrBusy
+	}
+	defer func() { <-v.admitted }()
 
 	select {
 	case v.slots <- struct{}{}:

@@ -50,7 +50,13 @@ const (
 	proofSHA256 = "sha256"
 )
 
-var impl = newImpl(context.Background(), newVerifier(2, min(4, runtime.GOMAXPROCS(0))))
+// hashers is how many shares are checked at once. Up to eight per hasher may
+// wait, about 160 ms of work at the 20 ms per hash that BenchmarkVerifierHash
+// measures.
+var (
+	hashers = min(4, runtime.GOMAXPROCS(0))
+	impl    = newImpl(context.Background(), newVerifier(2, hashers, 8*hashers))
+)
 
 func init() {
 	chall.Register(config.MoneroAlgorithm, impl)

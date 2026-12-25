@@ -40,7 +40,7 @@ func mustHash(s string) (out [32]byte) {
 
 func newTestVerifier(t testing.TB, maxSeeds, concurrency int) *verifier {
 	t.Helper()
-	v := newVerifier(maxSeeds, concurrency)
+	v := newVerifier(maxSeeds, concurrency, 8*concurrency)
 	t.Cleanup(v.close)
 	return v
 }
@@ -120,10 +120,10 @@ type fakeCaches struct {
 
 type span struct{ start, end time.Time }
 
-func newFakeVerifier(t *testing.T, maxSeeds int) (*verifier, *fakeCaches) {
+func newFakeVerifier(t *testing.T, maxSeeds, concurrency, waiting int) (*verifier, *fakeCaches) {
 	t.Helper()
 	f := &fakeCaches{started: make(chan [32]byte, 1024), hashing: make(chan struct{}, 1024)}
-	v := newVerifier(maxSeeds, 2)
+	v := newVerifier(maxSeeds, concurrency, waiting)
 	v.newCache = f.build
 	t.Cleanup(v.close)
 	return v, f
@@ -147,6 +147,15 @@ func (f *fakeCaches) build(seed [32]byte) (rxCache, error) {
 	f.spans = append(f.spans, span{start, time.Now()})
 	f.mu.Unlock()
 	return &fakeCache{f: f, seed: seed}, nil
+}
+
+// holdHashes makes hashes wait until the returned function runs, or the test
+// ends.
+func (f *fakeCaches) holdHashes(t *testing.T) (release func()) {
+	f.holdHash = make(chan struct{})
+	release = sync.OnceFunc(func() { close(f.holdHash) })
+	t.Cleanup(release)
+	return release
 }
 
 func (f *fakeCaches) report() (built [][32]byte, maxLive int) {
@@ -180,7 +189,7 @@ func seedN(n int) (seed [32]byte) {
 }
 
 func TestVerifierKeepsTwoSeeds(t *testing.T) {
-	v, _ := newFakeVerifier(t, 2)
+	v, _ := newFakeVerifier(t, 2, 2, 16)
 	seeds := [][32]byte{{1}, {2}, {3}}
 
 	v.prepare(seeds[0])
@@ -214,7 +223,7 @@ func TestVerifierKeepsTwoSeeds(t *testing.T) {
 // the CPU mostly idle.
 func TestVerifierSeedFlood(t *testing.T) {
 	t.Run("skipped seeds are never built", func(t *testing.T) {
-		v, f := newFakeVerifier(t, 2)
+		v, f := newFakeVerifier(t, 2, 2, 16)
 		f.gate = make(chan struct{})
 
 		v.prepare(seedN(0))
@@ -240,7 +249,7 @@ func TestVerifierSeedFlood(t *testing.T) {
 	})
 
 	t.Run("an evicted cache is freed before the next build", func(t *testing.T) {
-		v, f := newFakeVerifier(t, 2)
+		v, f := newFakeVerifier(t, 2, 2, 16)
 		v.prepare(seedN(1))
 		waitReady(t, v, seedN(1))
 		v.prepare(seedN(2))
@@ -249,7 +258,7 @@ func TestVerifierSeedFlood(t *testing.T) {
 		<-f.started
 
 		// A slow hash holds seed 1, the cache to evict next.
-		f.holdHash = make(chan struct{})
+		release := f.holdHashes(t)
 		hashed := make(chan error, 1)
 		go func() {
 			_, err := v.hash(t.Context(), seedN(1), nil)
@@ -264,7 +273,7 @@ func TestVerifierSeedFlood(t *testing.T) {
 		case <-time.After(200 * time.Millisecond):
 		}
 
-		close(f.holdHash)
+		release()
 		if err := <-hashed; err != nil {
 			t.Fatalf("the hash that held seed 1 failed: %v", err)
 		}
@@ -279,7 +288,7 @@ func TestVerifierSeedFlood(t *testing.T) {
 	})
 
 	t.Run("builds leave the CPU idle nine tenths of the time", func(t *testing.T) {
-		v, f := newFakeVerifier(t, 2)
+		v, f := newFakeVerifier(t, 2, 2, 16)
 		f.buildTime = 20 * time.Millisecond
 
 		for i := range 3 {
@@ -312,6 +321,53 @@ func TestVerifierBoundsConcurrency(t *testing.T) {
 	defer cancel()
 	if _, err := v.hash(ctx, liveSeed, liveBlob); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want the hash to give up waiting, got %v", err)
+	}
+}
+
+func TestVerifierAdmission(t *testing.T) {
+	// One hash at a time, and one more may wait for it.
+	v, f := newFakeVerifier(t, 1, 1, 1)
+	v.prepare(seedN(1))
+	waitReady(t, v, seedN(1))
+
+	release := f.holdHashes(t)
+	first := make(chan error, 1)
+	go func() {
+		_, err := v.hash(t.Context(), seedN(1), nil)
+		first <- err
+	}()
+	<-f.hashing
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	later := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := v.hash(ctx, seedN(1), nil)
+			later <- err
+		}()
+	}
+
+	// Whichever of the two arrives second finds the waiting place taken.
+	select {
+	case err := <-later:
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("want ErrBusy, got %v", err)
+		}
+		if waited := time.Since(start); waited > time.Second {
+			t.Errorf("turned away after %v, want at once", waited)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no request was turned away while one hashed and one waited")
+	}
+
+	release()
+	if err := <-first; err != nil {
+		t.Errorf("the running hash failed: %v", err)
+	}
+	if err := <-later; err != nil {
+		t.Errorf("the waiting hash failed: %v", err)
 	}
 }
 
