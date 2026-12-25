@@ -23,6 +23,12 @@ interface PageData {
 
 type Choice = "mine" | "standard";
 
+// The server forgets a challenge 30 minutes after it issued it. A visitor who
+// chooses late gets a fresh page that asks again, and a proof that took too
+// long is given up for a fresh challenge.
+const CHOICE_LIMIT_MS = 20 * 60_000;
+const PROOF_LIMIT_MS = 29 * 60_000;
+
 const alreadyBooted = window.__anubisBooted === true;
 window.__anubisBooted = true;
 
@@ -32,6 +38,9 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
   if (alreadyBooted) {
     return;
   }
+
+  const loadedAt = Date.now();
+  const olderThan = (ms: number): boolean => Date.now() - loadedAt > ms;
 
   const data = j("anubis_monero") as PageData;
   const { challenge } = j("anubis_challenge");
@@ -71,6 +80,10 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
   const passWithShare = async (
     share: Record<string, string>,
   ): Promise<string | null> => {
+    if (olderThan(PROOF_LIMIT_MS)) {
+      window.location.reload();
+      return null;
+    }
     const result = await checkShare(
       `${basePrefix}/.within.website/x/cmd/anubis/api/monero/check-share`,
       { id: challenge.id, ...share },
@@ -106,6 +119,10 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
       );
       const elapsedTime = `${Date.now() - t0}`;
       await waitForExtensions();
+      if (olderThan(PROOF_LIMIT_MS)) {
+        window.location.reload();
+        return;
+      }
       window.location.replace(
         passURL({
           proof: "sha256",
@@ -132,6 +149,14 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
   const agree = byID<HTMLButtonElement>("monero-agree");
   const decline = byID<HTMLButtonElement>("monero-decline");
 
+  // Refresh an old page when the visitor comes back to it, before they choose.
+  const refreshIfOld = () => {
+    if (!document.hidden && olderThan(CHOICE_LIMIT_MS)) {
+      window.location.reload();
+    }
+  };
+  document.addEventListener("visibilitychange", refreshIfOld);
+
   const choice = await new Promise<Choice>((resolve) => {
     agree.onclick = () => resolve("mine");
     decline.onclick = () => resolve("standard");
@@ -139,6 +164,12 @@ const byID = <T extends HTMLElement>(id: string): T => g(id) as T;
     agree.disabled = false;
     decline.disabled = false;
   });
+
+  document.removeEventListener("visibilitychange", refreshIfOld);
+  if (olderThan(CHOICE_LIMIT_MS)) {
+    window.location.reload();
+    return;
+  }
 
   // The pressed button is about to disappear; move focus to where the page
   // reports what happens next.

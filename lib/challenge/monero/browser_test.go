@@ -48,6 +48,7 @@ type browserRun struct {
 	Checks                   int    `json:"checks"`
 	LostChecks               int    `json:"lostChecks"`
 	NavigationsWhileChecking int    `json:"navigationsWhileChecking"`
+	FreshChallenge           bool   `json:"freshChallenge"`
 	ExtensionWaited          bool   `json:"extensionWaited"`
 	PassedBeforeExtension    bool   `json:"passedBeforeExtension"`
 	PassedWithoutExtension   bool   `json:"passedWithoutExtension"`
@@ -271,6 +272,21 @@ func TestBrowser(t *testing.T) {
 			t.Errorf("the page ran the standard check: %q", run.StatusMessages)
 		}
 		oneShareAtThePool(t)
+	})
+
+	// The server has forgotten the challenge of a page that was open for
+	// longer than a challenge lives. The page must get a fresh one and ask
+	// again before it does any work.
+	t.Run("stale", func(t *testing.T) {
+		run := visit(t, "stale")
+		consentPage(t, run)
+		reachedSite(t, run.Body)
+		noRandomX(t, run)
+		proofs(t, run, "sha256/document")
+		checks(t, run, 0, 0)
+		if !run.FreshChallenge {
+			t.Error("the page did not get a fresh challenge")
+		}
 	})
 
 	t.Run("framed", func(t *testing.T) {
