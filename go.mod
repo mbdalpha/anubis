@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	cel.dev/cel-go v0.32.0
+	git.gammaspectra.live/P2Pool/go-randomx/v4 v4.7.0
 	github.com/a-h/templ v0.3.1070
 	github.com/aws/aws-sdk-go-v2 v1.47.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.6
