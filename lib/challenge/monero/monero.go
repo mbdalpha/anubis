@@ -355,7 +355,7 @@ func (i *Impl) validateShare(r *http.Request, lg *slog.Logger, in *chall.Validat
 	if meetsTarget(got, a.Target) {
 		// A stale job still lets the visitor in, the share just isn't sent.
 		err := i.pool(in.Monero).client.Submit(a.JobID, share.nonce, got)
-		lg.DebugContext(ctx, "share meets the pool target", "job", a.JobID, "submitErr", err)
+		lg.DebugContext(ctx, "share meets the pool target", "work", workID(a.Seed, a.Blob), "submitErr", err)
 	}
 
 	return nil

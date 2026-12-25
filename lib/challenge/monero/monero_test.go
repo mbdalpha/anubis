@@ -1,6 +1,7 @@
 package monero
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +43,8 @@ type harness struct {
 	store store.Interface
 	pool  *stratumtest.Pool
 	conn  *stratumtest.Conn
+	// lg receives what Issue and Validate log. It discards by default.
+	lg *slog.Logger
 }
 
 func newTestImpl(t *testing.T) *Impl {
@@ -52,18 +56,24 @@ func newTestImpl(t *testing.T) *Impl {
 // site would hand out mining work for it.
 func newHarness(t *testing.T, impl *Impl, job stratumtest.Job, extensions ...string) *harness {
 	t.Helper()
+	return newPoolHarness(t, impl, config.Monero{Wallet: testWalletPrefix}, job, extensions...)
+}
+
+// newPoolHarness is newHarness with the pool settings in cfg. It fills in the
+// pool's address and the fallback difficulty.
+func newPoolHarness(t *testing.T, impl *Impl, cfg config.Monero, job stratumtest.Job, extensions ...string) *harness {
+	t.Helper()
 
 	pool := stratumtest.New(t)
+	cfg.Pool = pool.Addr()
+	cfg.FallbackDifficulty = new(testSHA256Level)
 	h := &harness{
-		t:    t,
-		impl: impl,
-		cfg: &config.Monero{
-			Pool:               pool.Addr(),
-			Wallet:             testWalletPrefix,
-			FallbackDifficulty: new(testSHA256Level),
-		},
+		t:     t,
+		impl:  impl,
+		cfg:   &cfg,
 		store: memory.New(t.Context()),
 		pool:  pool,
+		lg:    slog.New(slog.DiscardHandler),
 	}
 
 	p := impl.pool(h.cfg)
@@ -85,6 +95,13 @@ func (h *harness) waitFor(what string, cond func() bool) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func (h *harness) logger() *slog.Logger {
+	if h.lg == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return h.lg
 }
 
 func rule() *policy.Bot {
@@ -113,7 +130,7 @@ func (h *harness) issueFor(r *http.Request) issued {
 	c.PolicyRuleHash = rule().Hash()
 
 	w := httptest.NewRecorder()
-	comp, err := h.impl.Issue(w, r, slog.New(slog.DiscardHandler), &chall.IssueInput{
+	comp, err := h.impl.Issue(w, r, h.logger(), &chall.IssueInput{
 		Rule:      rule(),
 		Challenge: c,
 		Store:     h.store,
@@ -179,7 +196,7 @@ func (h *harness) validate(c *chall.Challenge, form map[string]string) error {
 		q.Set(k, v)
 	}
 	r := httptest.NewRequest(http.MethodGet, "/?"+q.Encode(), nil)
-	return h.impl.Validate(r, slog.New(slog.DiscardHandler), &chall.ValidateInput{
+	return h.impl.Validate(r, h.logger(), &chall.ValidateInput{
 		Rule:      rule(),
 		Challenge: c,
 		Store:     h.store,
@@ -512,6 +529,60 @@ func TestClaimSlotWithStaleJob(t *testing.T) {
 	}
 	if string(first) == string(second) {
 		t.Error("the current job handed out the same nonce range twice")
+	}
+}
+
+// lockedBuffer collects log output from several goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A pool can repeat the wallet and password in anything it sends, such as a
+// job ID. Nothing the method logs, at any level, may contain them.
+func TestPoolStringsStayOutOfLogs(t *testing.T) {
+	const wallet, password = "wallet-that-must-not-be-logged", "password-that-must-not-be-logged"
+
+	var out lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	// The pool client logs through the default logger.
+	prev := slog.Default()
+	slog.SetDefault(lg)
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	impl := newTestImpl(t)
+	h := newPoolHarness(t, impl, config.Monero{Wallet: wallet, Password: password}, stratumtest.NewJob(wallet+"."+password, 0xaa, stratumtest.EasyTarget))
+	h.lg = lg
+
+	got := h.issue()
+	nonce, hash := h.mine(got.data.Mining, true)
+	if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		t.Fatal(err)
+	}
+	if sub := h.conn.ExpectSubmit(t); sub.JobID != wallet+"."+password {
+		t.Fatalf("the share went to job %q", sub.JobID)
+	}
+
+	logs := out.String()
+	if !strings.Contains(logs, "share meets the pool target") {
+		t.Fatalf("the share was not logged:\n%s", logs)
+	}
+	for _, secret := range []string{wallet, password} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("the logs contain %q:\n%s", secret, logs)
+		}
 	}
 }
 
