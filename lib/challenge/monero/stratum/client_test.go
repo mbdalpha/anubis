@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,15 +20,16 @@ const testLogin = "WALLET-PLACEHOLDER"
 
 func startClient(t *testing.T, pool *stratumtest.Pool, onJob func(Job)) *Client {
 	t.Helper()
+	return runClient(t, Config{Addr: pool.Addr(), Login: testLogin, Agent: "anubis-test", OnJob: onJob}, slog.New(slog.DiscardHandler))
+}
 
-	c := New(Config{
-		Addr:       pool.Addr(),
-		Login:      testLogin,
-		Agent:      "anubis-test",
-		OnJob:      onJob,
-		MinBackoff: 10 * time.Millisecond,
-		MaxBackoff: 50 * time.Millisecond,
-	}, slog.New(slog.DiscardHandler))
+// runClient runs a client with short reconnect pauses until the test ends.
+func runClient(t *testing.T, cfg Config, lg *slog.Logger) *Client {
+	t.Helper()
+
+	cfg.MinBackoff = 10 * time.Millisecond
+	cfg.MaxBackoff = 50 * time.Millisecond
+	c := New(cfg, lg)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
@@ -279,4 +282,135 @@ func TestParseTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A pool that keeps talking but never answers the login must not hold the
+// session open: the whole login has one deadline.
+func TestLoginDeadline(t *testing.T) {
+	pool := stratumtest.New(t)
+	c := runClient(t, Config{Addr: pool.Addr(), Login: testLogin, LoginTimeout: 300 * time.Millisecond}, slog.New(slog.DiscardHandler))
+
+	conn := pool.Accept(t)
+	conn.Recv(t)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				if conn.Write(map[string]any{"jsonrpc": "2.0", "method": "chatter", "params": map[string]any{}}) != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	start := time.Now()
+	pool.Accept(t).Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+	if waited := time.Since(start); waited > 3*time.Second {
+		t.Errorf("the client gave up on the login after %v, want about 300ms", waited)
+	}
+	eventually(t, "job after the second login", func() bool { return currentID(c) == "1" })
+}
+
+// Shares belong to the session that accepted them. Shares still queued when
+// it ends must not reach the next session, even for a job with the same ID.
+func TestSharesDieWithTheirSession(t *testing.T) {
+	pool := stratumtest.New(t)
+	var client atomic.Pointer[Client]
+	var sessions, accepted atomic.Int32
+	client.Store(startClient(t, pool, func(job Job) {
+		if sessions.Add(1) > 1 {
+			return
+		}
+		// The first session's writer has not started yet, so these wait in
+		// its queue.
+		for i := range submitQueue {
+			if client.Load().Submit(job.ID, [4]byte{byte(i)}, [32]byte{}) == nil {
+				accepted.Add(1)
+			}
+		}
+	}))
+	c := client.Load()
+
+	first := pool.Accept(t)
+	msg := first.Recv(t)
+	login, err := json.Marshal(map[string]any{"id": msg.ID, "jsonrpc": "2.0", "result": map[string]any{
+		"id": stratumtest.SessionID, "status": "OK", "job": stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One write, so the session ends right after the login.
+	first.SendLine(t, string(login)+"\nnot json, which ends the session")
+
+	second := pool.Accept(t)
+	second.Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+	eventually(t, "job 1 in the second session", func() bool { return currentID(c) == "1" })
+	if accepted.Load() == 0 {
+		t.Fatal("the first session accepted no share, so this test proves nothing")
+	}
+	second.ExpectSilence(t, 300*time.Millisecond)
+}
+
+// Pools echo the login and password in error messages. Neither may reach
+// the log.
+func TestSecretsStayOutOfLogs(t *testing.T) {
+	const wallet = "4WALLET-PLACEHOLDER-THAT-MUST-NOT-BE-LOGGED"
+	const password = "hunter2-must-not-be-logged"
+
+	var logs syncBuffer
+	pool := stratumtest.New(t)
+	c := runClient(t, Config{Addr: pool.Addr(), Login: wallet, Password: password}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	conn := pool.Accept(t)
+	msg := conn.Recv(t)
+	conn.Send(t, map[string]any{"id": msg.ID, "error": map[string]any{"code": -1, "message": "bad login " + wallet + " with password " + password}})
+
+	conn = pool.Accept(t)
+	conn.Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+	eventually(t, "job 1", func() bool { return currentID(c) == "1" })
+	if err := c.Submit("1", [4]byte{}, [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	msg = conn.Recv(t)
+	conn.Send(t, map[string]any{"id": msg.ID, "error": map[string]any{"code": -1, "message": "low difficulty share from " + wallet}})
+	badJob := stratumtest.NewJob("2", 0xbb, stratumtest.EasyTarget)
+	badJob.Algo = wallet
+	conn.Notify(t, badJob)
+	eventually(t, "the bad job to be logged", func() bool { return strings.Contains(logs.String(), "can't be mined") })
+
+	out := logs.String()
+	for _, want := range []string{"bad login", "low difficulty share from"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the log lacks %q, so this test proves nothing:\n%s", want, out)
+		}
+	}
+	for _, secret := range []string{wallet, password} {
+		if strings.Contains(out, secret) {
+			t.Errorf("the log contains %q:\n%s", secret, out)
+		}
+	}
+}
+
+// syncBuffer is a bytes.Buffer that goroutines can write at once.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,16 +66,21 @@ type Config struct {
 	// MinBackoff and MaxBackoff bound the pause between reconnects. Zero
 	// values mean one second and one minute.
 	MinBackoff, MaxBackoff time.Duration
+
+	// LoginTimeout bounds the login. Zero means 30 seconds.
+	LoginTimeout time.Duration
 }
 
 // Client keeps one pool session open and tracks the pool's current job.
 type Client struct {
-	cfg     Config
-	lg      *slog.Logger
-	submits chan submission
+	cfg Config
+	lg  *slog.Logger
 
 	mu  sync.Mutex
 	job *Job
+	// queue holds the current session's shares until its writer sends them.
+	// It is nil between sessions, and shares left in it die with the session.
+	queue chan submission
 }
 
 type submission struct {
@@ -90,10 +96,12 @@ func New(cfg Config, lg *slog.Logger) *Client {
 	if cfg.MaxBackoff == 0 {
 		cfg.MaxBackoff = time.Minute
 	}
+	if cfg.LoginTimeout == 0 {
+		cfg.LoginTimeout = loginTimeout
+	}
 	return &Client{
-		cfg:     cfg,
-		lg:      lg.With("pool", cfg.Addr),
-		submits: make(chan submission, submitQueue),
+		cfg: cfg,
+		lg:  slog.New(redact(lg.Handler(), cfg.Login, cfg.Password)).With("pool", cfg.Addr),
 	}
 }
 
@@ -121,15 +129,34 @@ func (c *Client) setJob(job *Job) {
 
 // Submit queues a share for the current job without waiting for the pool.
 func (c *Client) Submit(jobID string, nonce [4]byte, hash [32]byte) error {
-	if job, ok := c.Current(); !ok || job.ID != jobID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.job == nil || c.job.ID != jobID || c.queue == nil {
 		return ErrStaleJob
 	}
 	select {
-	case c.submits <- submission{jobID: jobID, nonce: nonce, hash: hash}:
+	case c.queue <- submission{jobID: jobID, nonce: nonce, hash: hash}:
 		return nil
 	default:
 		return ErrQueueFull
 	}
+}
+
+// startSession gives a new session its own share queue.
+func (c *Client) startSession() chan submission {
+	queue := make(chan submission, submitQueue)
+	c.mu.Lock()
+	c.queue = queue
+	c.mu.Unlock()
+	return queue
+}
+
+// endSession forgets the session's job and drops its unsent shares.
+func (c *Client) endSession() {
+	c.mu.Lock()
+	c.job = nil
+	c.queue = nil
+	c.mu.Unlock()
 }
 
 // Run keeps a pool session open until ctx ends, reconnecting with backoff.
@@ -137,7 +164,7 @@ func (c *Client) Run(ctx context.Context) {
 	backoff := c.cfg.MinBackoff
 	for {
 		loggedIn, err := c.session(ctx)
-		c.setJob(nil)
+		c.endSession()
 		connected.Set(0)
 		if ctx.Err() != nil {
 			return
@@ -225,8 +252,8 @@ func (s *conn) call(method string, params any) (uint64, error) {
 	return s.nextID, err
 }
 
-func (s *conn) read(timeout time.Duration) (message, error) {
-	if err := s.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+func (s *conn) read(deadline time.Time) (message, error) {
+	if err := s.SetReadDeadline(deadline); err != nil {
 		return message{}, err
 	}
 	line, err := s.rd.ReadSlice('\n')
@@ -277,9 +304,12 @@ func (c *Client) session(ctx context.Context) (loggedIn bool, err error) {
 		return false, err
 	}
 
+	// One deadline for the whole login, so a pool that keeps sending other
+	// messages can't hold it open.
+	loginDeadline := time.Now().Add(c.cfg.LoginTimeout)
 	var login loginResult
 	for {
-		msg, err := s.read(loginTimeout)
+		msg, err := s.read(loginDeadline)
 		if err != nil {
 			return false, err
 		}
@@ -296,13 +326,14 @@ func (c *Client) session(ctx context.Context) (loggedIn bool, err error) {
 	}
 
 	nicehash := slices.Contains(login.Extensions, "nicehash")
+	queue := c.startSession()
 	c.handleJob(*login.Job, nicehash)
 	connected.Set(1)
 
-	go c.write(ctx, cancel, s, login.ID, slices.Contains(login.Extensions, "keepalive"))
+	go c.write(ctx, cancel, s, queue, login.ID, slices.Contains(login.Extensions, "keepalive"))
 
 	for {
-		msg, err := s.read(idleTimeout)
+		msg, err := s.read(time.Now().Add(idleTimeout))
 		if err != nil {
 			return true, err
 		}
@@ -351,8 +382,8 @@ func (c *Client) handleReply(msg message) {
 	}
 }
 
-// write sends queued shares and keepalives until the session ends.
-func (c *Client) write(ctx context.Context, cancel context.CancelFunc, s *conn, session string, keepalive bool) {
+// write sends the session's queued shares and keepalives until it ends.
+func (c *Client) write(ctx context.Context, cancel context.CancelFunc, s *conn, queue <-chan submission, session string, keepalive bool) {
 	defer cancel()
 
 	var tick <-chan time.Time
@@ -370,7 +401,7 @@ func (c *Client) write(ctx context.Context, cancel context.CancelFunc, s *conn, 
 			if _, err := s.call("keepalived", map[string]string{"id": session}); err != nil {
 				return
 			}
-		case sub := <-c.submits:
+		case sub := <-queue:
 			if job, ok := c.Current(); !ok || job.ID != sub.jobID {
 				continue
 			}
@@ -384,5 +415,64 @@ func (c *Client) write(ctx context.Context, cancel context.CancelFunc, s *conn, 
 			}
 			shares.WithLabelValues("submitted").Inc()
 		}
+	}
+}
+
+// redact wraps h so that no record shows any of secrets. Pools echo the login
+// and password back in error messages, and those reach the log.
+func redact(h slog.Handler, secrets ...string) slog.Handler {
+	var pairs []string
+	for _, s := range secrets {
+		if s != "" {
+			pairs = append(pairs, s, "[redacted]")
+		}
+	}
+	if len(pairs) == 0 {
+		return h
+	}
+	return redactor{Handler: h, r: strings.NewReplacer(pairs...)}
+}
+
+type redactor struct {
+	slog.Handler
+	r *strings.Replacer
+}
+
+func (h redactor) Handle(ctx context.Context, rec slog.Record) error {
+	out := slog.NewRecord(rec.Time, rec.Level, h.r.Replace(rec.Message), rec.PC)
+	rec.Attrs(func(a slog.Attr) bool {
+		out.AddAttrs(h.attr(a))
+		return true
+	})
+	return h.Handler.Handle(ctx, out)
+}
+
+func (h redactor) WithAttrs(attrs []slog.Attr) slog.Handler {
+	out := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		out[i] = h.attr(a)
+	}
+	return redactor{Handler: h.Handler.WithAttrs(out), r: h.r}
+}
+
+func (h redactor) WithGroup(name string) slog.Handler {
+	return redactor{Handler: h.Handler.WithGroup(name), r: h.r}
+}
+
+// attr turns strings, errors and other values into redacted strings.
+func (h redactor) attr(a slog.Attr) slog.Attr {
+	v := a.Value.Resolve()
+	switch v.Kind() {
+	case slog.KindGroup:
+		group := v.Group()
+		out := make([]any, len(group))
+		for i, g := range group {
+			out[i] = h.attr(g)
+		}
+		return slog.Group(a.Key, out...)
+	case slog.KindString, slog.KindAny:
+		return slog.String(a.Key, h.r.Replace(v.String()))
+	default:
+		return a
 	}
 }
