@@ -121,8 +121,12 @@ func TestMoneroValid(t *testing.T) {
 			input: Monero{Pool: "pool.example.com:3333", Wallet: fakeMoneroAddress(moneroIntegratedPrefix, 0x33, 72)},
 		},
 		{
-			name:  "IPv6 pool with TLS and fallback difficulty zero",
-			input: Monero{Pool: "[2001:db8::1]:443", Wallet: standard, TLS: true, FallbackDifficulty: new(0)},
+			name:  "IPv6 pool with TLS and the lowest fallback difficulty",
+			input: Monero{Pool: "[2001:db8::1]:443", Wallet: standard, TLS: true, FallbackDifficulty: new(1)},
+		},
+		{
+			name:  "highest fallback difficulty",
+			input: Monero{Pool: "pool.example.com:3333", Wallet: standard, FallbackDifficulty: new(6)},
 		},
 		{
 			name:  "no pool",
@@ -185,8 +189,13 @@ func TestMoneroValid(t *testing.T) {
 			err:   ErrInvalidMoneroFallbackDifficulty,
 		},
 		{
-			name:  "fallback difficulty too high",
-			input: Monero{Pool: "pool.example.com:3333", Wallet: standard, FallbackDifficulty: new(65)},
+			name:  "fallback difficulty zero needs no work",
+			input: Monero{Pool: "pool.example.com:3333", Wallet: standard, FallbackDifficulty: new(0)},
+			err:   ErrInvalidMoneroFallbackDifficulty,
+		},
+		{
+			name:  "fallback difficulty that makes declining impractical",
+			input: Monero{Pool: "pool.example.com:3333", Wallet: standard, FallbackDifficulty: new(7)},
 			err:   ErrInvalidMoneroFallbackDifficulty,
 		},
 	} {
@@ -214,15 +223,6 @@ func TestMoneroValidReportsEveryProblem(t *testing.T) {
 		if !errors.Is(err, want) {
 			t.Errorf("want %v in: %v", want, err)
 		}
-	}
-}
-
-func TestMoneroSHA256Difficulty(t *testing.T) {
-	if got := (&Monero{}).SHA256Difficulty(); got != 4 {
-		t.Errorf("default: got %d, want 4", got)
-	}
-	if got := (&Monero{FallbackDifficulty: new(2)}).SHA256Difficulty(); got != 2 {
-		t.Errorf("set: got %d, want 2", got)
 	}
 }
 

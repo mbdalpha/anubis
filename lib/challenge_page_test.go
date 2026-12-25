@@ -55,7 +55,7 @@ func TestChallengePagesHaveScriptWatchdog(t *testing.T) {
 			if method == config.MoneroAlgorithm {
 				// A fake pool that never sends a job, so the page offers only
 				// the SHA-256 check. Both versions of the page load monero.mjs.
-				in.Monero = &config.Monero{Pool: stratumtest.New(t).Addr(), Wallet: "fake-pool-login"}
+				in.Monero = &config.Monero{Pool: stratumtest.New(t).Addr(), Wallet: "fake-pool-login", FallbackDifficulty: new(4)}
 			}
 
 			cmp, err := impl.Issue(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), slog.With(), in)

@@ -75,7 +75,6 @@ func newParsedConfig(orig *config.Config) *ParsedConfig {
 		OpenGraph:   orig.OpenGraph,
 		StatusCodes: orig.StatusCodes,
 		Metrics:     orig.Metrics,
-		Monero:      orig.Monero,
 	}
 }
 
@@ -144,6 +143,14 @@ func ParseConfig(ctx context.Context, fin io.Reader, fname string, defaultDiffic
 		}
 	case false:
 		validationErrs = append(validationErrs, config.ErrUnknownStoreBackend)
+	}
+
+	if c.Monero != nil {
+		if m, err := c.Monero.WithDefaultDifficulty(defaultDifficulty); err != nil {
+			validationErrs = append(validationErrs, err)
+		} else {
+			result.Monero = m
+		}
 	}
 
 	result.DnsCache = dns.NewDNSCache(result.orig.DNSTTL.Forward, result.orig.DNSTTL.Reverse, result.Store)

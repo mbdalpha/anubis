@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/TecharoHQ/anubis"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -24,6 +23,14 @@ const MoneroAlgorithm = "monero"
 // would leave a visible share of visitors without a solution.
 const MaxMoneroDifficulty = 12
 
+// The SHA-256 difficulty for visitors who don't mine stays in this range. Zero
+// needs no work, and above six the standard check takes so long that declining
+// to mine stops being a fair choice.
+const (
+	MinMoneroFallbackDifficulty = 1
+	MaxMoneroFallbackDifficulty = 6
+)
+
 var (
 	ErrInvalidMoneroConfig             = errors.New("config: invalid monero configuration")
 	ErrMoneroNotConfigured             = errors.New("config: the monero challenge algorithm needs a top-level monero block")
@@ -32,13 +39,14 @@ var (
 	ErrInvalidMoneroPool               = errors.New("config.Monero: pool must be host:port")
 	ErrNoMoneroWallet                  = errors.New("config.Monero: must define wallet")
 	ErrInvalidMoneroWallet             = errors.New("config.Monero: wallet is not a valid Monero mainnet address")
-	ErrInvalidMoneroFallbackDifficulty = errors.New("config.Monero: fallbackDifficulty must be between 0 and 64")
+	ErrInvalidMoneroFallbackDifficulty = errors.New("config.Monero: fallbackDifficulty must be between " + strconv.Itoa(MinMoneroFallbackDifficulty) + " and " + strconv.Itoa(MaxMoneroFallbackDifficulty))
 )
 
 // Monero configures the pool that the monero challenge algorithm mines for.
 type Monero struct {
 	// FallbackDifficulty is the SHA-256 difficulty for visitors who decline to
-	// mine, or who get the challenge while the pool is unavailable.
+	// mine, or who get the challenge while the pool is unavailable. Without it,
+	// WithDefaultDifficulty fills in the operator's default difficulty.
 	FallbackDifficulty *int   `json:"fallbackDifficulty,omitempty" yaml:"fallbackDifficulty,omitempty"`
 	Pool               string `json:"pool" yaml:"pool"`
 	Wallet             string `json:"wallet" yaml:"wallet"`
@@ -61,8 +69,8 @@ func (m *Monero) Valid() error {
 		errs = append(errs, fmt.Errorf("%w: %w", ErrInvalidMoneroWallet, err))
 	}
 
-	if d := m.SHA256Difficulty(); d < 0 || d > 64 {
-		errs = append(errs, fmt.Errorf("%w, got: %d", ErrInvalidMoneroFallbackDifficulty, d))
+	if m.FallbackDifficulty != nil && !validFallbackDifficulty(*m.FallbackDifficulty) {
+		errs = append(errs, fmt.Errorf("%w, got: %d", ErrInvalidMoneroFallbackDifficulty, *m.FallbackDifficulty))
 	}
 
 	if len(errs) != 0 {
@@ -72,13 +80,28 @@ func (m *Monero) Valid() error {
 	return nil
 }
 
-// SHA256Difficulty is the difficulty of the SHA-256 challenge that visitors get
-// instead of mining.
-func (m *Monero) SHA256Difficulty() int {
+// WithDefaultDifficulty returns a copy of m whose FallbackDifficulty is set,
+// to defaultDifficulty when the policy file leaves it out. That value must be
+// in the same range.
+func (m Monero) WithDefaultDifficulty(defaultDifficulty int) (*Monero, error) {
 	if m.FallbackDifficulty == nil {
-		return anubis.DefaultDifficulty
+		if !validFallbackDifficulty(defaultDifficulty) {
+			return nil, fmt.Errorf("%w: fallbackDifficulty is not set and the default difficulty is %d, so set it", ErrInvalidMoneroFallbackDifficulty, defaultDifficulty)
+		}
+		m.FallbackDifficulty = &defaultDifficulty
 	}
+	return &m, nil
+}
+
+// SHA256Difficulty is the difficulty of the SHA-256 challenge that visitors get
+// instead of mining. It needs a FallbackDifficulty, which policy.ParseConfig
+// always sets with WithDefaultDifficulty.
+func (m *Monero) SHA256Difficulty() int {
 	return *m.FallbackDifficulty
+}
+
+func validFallbackDifficulty(d int) bool {
+	return d >= MinMoneroFallbackDifficulty && d <= MaxMoneroFallbackDifficulty
 }
 
 func validHostPort(hostport string) error {
