@@ -1,8 +1,0 @@
-# browser_test.go switches this rule to the monero algorithm after loading.
-bots:
-  - name: everyone
-    path_regex: .*
-    action: CHALLENGE
-    challenge:
-      algorithm: fast
-      difficulty: 9
