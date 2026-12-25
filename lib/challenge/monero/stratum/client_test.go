@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,7 +130,8 @@ func TestSubmit(t *testing.T) {
 	var hash [32]byte
 	hash[31] = 0x7f
 
-	if err := c.Submit("1", nonce, hash); err != nil {
+	job, _ := c.Current()
+	if err := c.Submit(job.SeedHash, mined(job, nonce), hash); err != nil {
 		t.Fatal(err)
 	}
 	got := conn.ExpectSubmit(t)
@@ -143,12 +145,88 @@ func TestSubmit(t *testing.T) {
 		t.Errorf("got %+v, want %+v", got, want)
 	}
 
-	t.Run("stale job", func(t *testing.T) {
-		if err := c.Submit("0", nonce, hash); !errors.Is(err, ErrStaleJob) {
-			t.Fatalf("want ErrStaleJob, got %v", err)
-		}
-		conn.ExpectSilence(t, 100*time.Millisecond)
-	})
+	other := job
+	other.Blob = slices.Clone(job.Blob)
+	other.Blob[0] ^= 1
+	for _, tt := range []struct {
+		name  string
+		seed  [32]byte
+		input []byte
+	}{
+		{"other blob", job.SeedHash, mined(other, nonce)},
+		{"other seed", [32]byte{1}, mined(job, nonce)},
+		{"short blob", job.SeedHash, mined(job, nonce)[:NonceEnd]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := c.Submit(tt.seed, tt.input, hash); !errors.Is(err, ErrStaleJob) {
+				t.Fatalf("want ErrStaleJob, got %v", err)
+			}
+			conn.ExpectSilence(t, 100*time.Millisecond)
+		})
+	}
+}
+
+// mined returns job's blob with nonce filled in, as a miner hashes it.
+func mined(job Job, nonce [4]byte) []byte {
+	input := slices.Clone(job.Blob)
+	copy(input[NonceOffset:], nonce[:])
+	return input
+}
+
+// A new session can reuse a job ID for other work. A share for the old work
+// must not go out under it.
+func TestSubmitAfterReconnectWithTheSameJobID(t *testing.T) {
+	pool := stratumtest.New(t)
+	c := startClient(t, pool, nil)
+
+	first := pool.Accept(t)
+	first.Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+	eventually(t, "job 1", func() bool { return currentID(c) == "1" })
+	old, _ := c.Current()
+
+	first.Close()
+	eventually(t, "the job to be dropped", func() bool { return currentID(c) == "" })
+	second := pool.Accept(t)
+	second.Login(t, stratumtest.NewJob("1", 0xbb, stratumtest.EasyTarget))
+	eventually(t, "job 1 in the new session", func() bool { return currentID(c) == "1" })
+
+	if err := c.Submit(old.SeedHash, mined(old, [4]byte{}), [32]byte{}); !errors.Is(err, ErrStaleJob) {
+		t.Errorf("want ErrStaleJob, got %v", err)
+	}
+	second.ExpectSilence(t, 200*time.Millisecond)
+
+	// The new session's own work still goes out.
+	job, _ := c.Current()
+	if err := c.Submit(job.SeedHash, mined(job, [4]byte{}), [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := second.ExpectSubmit(t); got.JobID != "1" {
+		t.Errorf("submitted to job %q", got.JobID)
+	}
+}
+
+// With nicehash the pool picks the nonce's top byte, so a share whose top
+// byte differs from the job's is not the job's work.
+func TestSubmitNicehashTopByte(t *testing.T) {
+	pool := stratumtest.New(t)
+	c := startClient(t, pool, nil)
+
+	job := stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget)
+	job.Blob = job.Blob[:2*(NonceEnd-1)] + "5a" + job.Blob[2*NonceEnd:]
+	conn := pool.Accept(t)
+	conn.Login(t, job, "nicehash")
+	eventually(t, "job 1", func() bool { return currentID(c) == "1" })
+	cur, _ := c.Current()
+
+	if err := c.Submit(cur.SeedHash, mined(cur, [4]byte{1, 2, 3, 0x5b}), [32]byte{}); !errors.Is(err, ErrStaleJob) {
+		t.Errorf("another top byte: want ErrStaleJob, got %v", err)
+	}
+	if err := c.Submit(cur.SeedHash, mined(cur, [4]byte{1, 2, 3, 0x5a}), [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := conn.ExpectSubmit(t); got.Nonce != "0102035a" {
+		t.Errorf("submitted nonce %s", got.Nonce)
+	}
 }
 
 func TestReconnect(t *testing.T) {
@@ -158,11 +236,12 @@ func TestReconnect(t *testing.T) {
 	conn := pool.Accept(t)
 	conn.Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
 	eventually(t, "job 1", func() bool { return currentID(c) == "1" })
+	old, _ := c.Current()
 
 	conn.Close()
 	eventually(t, "the job to be dropped", func() bool { return currentID(c) == "" })
 
-	if err := c.Submit("1", [4]byte{}, [32]byte{}); !errors.Is(err, ErrStaleJob) {
+	if err := c.Submit(old.SeedHash, mined(old, [4]byte{}), [32]byte{}); !errors.Is(err, ErrStaleJob) {
 		t.Errorf("submit while disconnected: want ErrStaleJob, got %v", err)
 	}
 
@@ -330,7 +409,7 @@ func TestSharesDieWithTheirSession(t *testing.T) {
 		// The first session's writer has not started yet, so these wait in
 		// its queue.
 		for i := range submitQueue {
-			if client.Load().Submit(job.ID, [4]byte{byte(i)}, [32]byte{}) == nil {
+			if client.Load().Submit(job.SeedHash, mined(job, [4]byte{byte(i)}), [32]byte{}) == nil {
 				accepted.Add(1)
 			}
 		}
@@ -374,7 +453,8 @@ func TestSecretsStayOutOfLogs(t *testing.T) {
 	conn = pool.Accept(t)
 	conn.Login(t, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
 	eventually(t, "job 1", func() bool { return currentID(c) == "1" })
-	if err := c.Submit("1", [4]byte{}, [32]byte{}); err != nil {
+	job, _ := c.Current()
+	if err := c.Submit(job.SeedHash, mined(job, [4]byte{}), [32]byte{}); err != nil {
 		t.Fatal(err)
 	}
 	msg = conn.Recv(t)

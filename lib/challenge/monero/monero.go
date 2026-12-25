@@ -169,7 +169,6 @@ func (p *pool) claimSlot(job stratum.Job) ([]byte, bool) {
 // ID for as long as the challenge lives. The nonce's upper bytes in Blob are
 // the visitor's slot.
 type assignment struct {
-	JobID      string   `json:"jobID"`
 	Blob       []byte   `json:"blob"`
 	Seed       [32]byte `json:"seed"`
 	Target     uint64   `json:"target"`
@@ -249,7 +248,6 @@ func (i *Impl) assign(r *http.Request, in *chall.IssueInput) (miningWork, error)
 	}
 
 	a := assignment{
-		JobID:      job.ID,
 		Blob:       blob,
 		Seed:       job.SeedHash,
 		Target:     job.Target,
@@ -354,7 +352,7 @@ func (i *Impl) validateShare(r *http.Request, lg *slog.Logger, in *chall.Validat
 
 	if meetsTarget(got, a.Target) {
 		// A stale job still lets the visitor in, the share just isn't sent.
-		err := i.pool(in.Monero).client.Submit(a.JobID, share.nonce, got)
+		err := i.pool(in.Monero).client.Submit(a.Seed, input, got)
 		lg.DebugContext(ctx, "share meets the pool target", "work", workID(a.Seed, a.Blob), "submitErr", err)
 	}
 

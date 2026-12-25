@@ -3,6 +3,7 @@
 package stratum
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -32,6 +33,21 @@ type Job struct {
 	Target uint64 `json:"target"`
 	// Nicehash is set when the pool reserves the nonce's top byte.
 	Nicehash bool `json:"nicehash"`
+}
+
+// Carries reports whether input, a hashing blob with its nonce filled in, is
+// this job's work: the same seed, and the same bytes outside the part of the
+// nonce that miners choose. With nicehash the pool chooses the nonce's top
+// byte, so that byte must match too.
+func (j Job) Carries(seed [32]byte, input []byte) bool {
+	if seed != j.SeedHash || len(input) != len(j.Blob) {
+		return false
+	}
+	free := NonceEnd
+	if j.Nicehash {
+		free--
+	}
+	return bytes.Equal(input[:NonceOffset], j.Blob[:NonceOffset]) && bytes.Equal(input[free:], j.Blob[free:])
 }
 
 type wireJob struct {

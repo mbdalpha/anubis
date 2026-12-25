@@ -83,9 +83,12 @@ type Client struct {
 	queue chan submission
 }
 
+// submission is a share for the job with ID jobID, whose work input is: the
+// hashing blob with the nonce filled in, under seed.
 type submission struct {
 	jobID string
-	nonce [4]byte
+	seed  [32]byte
+	input []byte
 	hash  [32]byte
 }
 
@@ -127,15 +130,18 @@ func (c *Client) setJob(job *Job) {
 	}
 }
 
-// Submit queues a share for the current job without waiting for the pool.
-func (c *Client) Submit(jobID string, nonce [4]byte, hash [32]byte) error {
+// Submit queues a share without waiting for the pool. input is the hashing
+// blob it was mined on, with the nonce filled in, under seed. The share goes
+// out only while the current job carries that work, whatever the job's ID: a
+// new session can reuse an ID for other work.
+func (c *Client) Submit(seed [32]byte, input []byte, hash [32]byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.job == nil || c.job.ID != jobID || c.queue == nil {
+	if c.job == nil || c.queue == nil || !c.job.Carries(seed, input) {
 		return ErrStaleJob
 	}
 	select {
-	case c.queue <- submission{jobID: jobID, nonce: nonce, hash: hash}:
+	case c.queue <- submission{jobID: c.job.ID, seed: seed, input: slices.Clone(input), hash: hash}:
 		return nil
 	default:
 		return ErrQueueFull
@@ -402,13 +408,13 @@ func (c *Client) write(ctx context.Context, cancel context.CancelFunc, s *conn, 
 				return
 			}
 		case sub := <-queue:
-			if job, ok := c.Current(); !ok || job.ID != sub.jobID {
+			if job, ok := c.Current(); !ok || job.ID != sub.jobID || !job.Carries(sub.seed, sub.input) {
 				continue
 			}
 			if _, err := s.call("submit", map[string]string{
 				"id":     session,
 				"job_id": sub.jobID,
-				"nonce":  hex.EncodeToString(sub.nonce[:]),
+				"nonce":  hex.EncodeToString(sub.input[NonceOffset:NonceEnd]),
 				"result": hex.EncodeToString(sub.hash[:]),
 			}); err != nil {
 				return

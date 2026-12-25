@@ -281,7 +281,9 @@ func TestImpl(t *testing.T) {
 		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
 		got := h.issue()
 
-		h.conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.EasyTarget))
+		next := stratumtest.NewJob("2", 0xaa, stratumtest.EasyTarget)
+		next.Blob = stratumtest.Blob(0xab)
+		h.conn.Notify(t, next)
 		h.waitFor("job 2", func() bool {
 			cur, ok := impl.pool(h.cfg).client.Current()
 			return ok && cur.ID == "2"
@@ -292,6 +294,49 @@ func TestImpl(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.conn.ExpectSilence(t, 200*time.Millisecond)
+	})
+
+	t.Run("a share for work the pool sent again under a new job ID goes to that ID", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+		got := h.issue()
+
+		h.conn.Notify(t, stratumtest.NewJob("2", 0xaa, stratumtest.EasyTarget))
+		h.waitFor("job 2", func() bool {
+			cur, ok := impl.pool(h.cfg).client.Current()
+			return ok && cur.ID == "2"
+		})
+
+		nonce, hash := h.mine(got.data.Mining, true)
+		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+			t.Fatal(err)
+		}
+		if sub := h.conn.ExpectSubmit(t); sub.JobID != "2" || sub.Nonce != nonce {
+			t.Errorf("submitted %+v, want job 2 and nonce %s", sub, nonce)
+		}
+	})
+
+	// After a reconnect the pool can reuse a job ID for other work. A share
+	// for the old work still lets the visitor in, but must not go to the pool
+	// under the reused ID.
+	t.Run("a share is not sent to a new session that reuses its job ID", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
+		got := h.issue()
+
+		other := stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget)
+		other.Blob = stratumtest.Blob(0xab)
+		h.conn.Close()
+		h.conn = h.pool.Accept(t)
+		h.conn.Login(t, other)
+		h.waitFor("the new session's job", func() bool {
+			cur, ok := impl.pool(h.cfg).client.Current()
+			return ok && hex.EncodeToString(cur.Blob) == other.Blob
+		})
+
+		nonce, hash := h.mine(got.data.Mining, true)
+		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+			t.Fatal(err)
+		}
+		h.conn.ExpectSilence(t, 300*time.Millisecond)
 	})
 
 	t.Run("replayed share is rejected", func(t *testing.T) {
