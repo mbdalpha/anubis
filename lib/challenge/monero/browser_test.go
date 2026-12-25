@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,15 +35,21 @@ type browserRun struct {
 	StatusMessages []string `json:"statusMessages"`
 	HashRate       float64  `json:"hashRate"`
 	Workers        int      `json:"workers"`
-	SetupMs        int      `json:"setupMs"`
-	MiningMs       int      `json:"miningMs"`
-	FinalURL       string   `json:"finalURL"`
-	Body           string   `json:"body"`
+	// MinerWorkers counts workers started after the choice (and before Stop).
+	MinerWorkers           int    `json:"minerWorkers"`
+	MinersClosedBeforePass bool   `json:"minersClosedBeforePass"`
+	StopFocused            bool   `json:"stopFocused"`
+	PassProof              string `json:"passProof"`
+	SetupMs                int    `json:"setupMs"`
+	MiningMs               int    `json:"miningMs"`
+	FinalURL               string `json:"finalURL"`
+	Body                   string `json:"body"`
 }
 
-// TestBrowser drives headless Chromium through the consent page twice, once
-// declining and once agreeing. It needs built web assets and Playwright's
-// Chromium, so it only runs when ANUBIS_BROWSER_TEST is set.
+// TestBrowser drives headless Chromium through the consent page three times:
+// declining, agreeing, and agreeing then pressing Stop. It needs built web
+// assets and Playwright's Chromium, so it only runs when ANUBIS_BROWSER_TEST
+// is set.
 func TestBrowser(t *testing.T) {
 	if os.Getenv("ANUBIS_BROWSER_TEST") == "" {
 		t.Skip("set ANUBIS_BROWSER_TEST=1 to run this test in a real browser")
@@ -55,8 +62,10 @@ func TestBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The wallet never leaves this process: the fake pool takes any login.
-	pol.Monero = &config.Monero{Pool: pool.Addr(), Wallet: "fake-pool-login", FallbackDifficulty: new(3)}
+	// The wallet never leaves this process: the fake pool takes any login. The
+	// fallback check takes long enough (about a million hashes) that the Stop
+	// visit can tell the page ended its miners before it moved on.
+	pol.Monero = &config.Monero{Pool: pool.Addr(), Wallet: "fake-pool-login", FallbackDifficulty: new(5)}
 	for i := range pol.Bots {
 		pol.Bots[i].Challenge.Algorithm = config.MoneroAlgorithm
 	}
@@ -93,8 +102,8 @@ func TestBrowser(t *testing.T) {
 	if err := json.Unmarshal(out, &runs); err != nil {
 		t.Fatalf("can't read browser output: %v\n%s", err, out)
 	}
-	if len(runs) != 2 {
-		t.Fatalf("want two runs, got %d", len(runs))
+	if len(runs) != 3 {
+		t.Fatalf("want three runs, got %d", len(runs))
 	}
 
 	for _, run := range runs {
@@ -119,15 +128,37 @@ func TestBrowser(t *testing.T) {
 		})
 	}
 
-	decline, agree := runs[0], runs[1]
+	decline, agree, stop := runs[0], runs[1], runs[2]
 	if len(decline.RandomXAfterChoice) != 0 {
 		t.Errorf("declining still fetched RandomX assets: %v", decline.RandomXAfterChoice)
+	}
+	if decline.PassProof != "sha256" {
+		t.Errorf("declining passed with proof %q, want sha256", decline.PassProof)
 	}
 	if len(agree.RandomXAfterChoice) == 0 {
 		t.Error("agreeing never fetched the RandomX worker")
 	}
+	if agree.PassProof != "share" {
+		t.Errorf("agreeing passed with proof %q, want share", agree.PassProof)
+	}
 	if agree.HashRate <= 0 {
 		t.Error("no hash rate was reported while mining")
+	}
+	if agree.MinerWorkers != agree.Workers {
+		t.Errorf("the page said %d workers but started %d", agree.Workers, agree.MinerWorkers)
+	}
+
+	if !stop.StopFocused {
+		t.Error("the Stop button did not have focus while mining")
+	}
+	if stop.MinerWorkers == 0 || !stop.MinersClosedBeforePass {
+		t.Errorf("pressing Stop did not end all %d mining workers before the page moved on", stop.MinerWorkers)
+	}
+	if !slices.ContainsFunc(stop.StatusMessages, func(s string) bool { return strings.HasPrefix(s, "Mining stopped.") }) {
+		t.Errorf("the visitor was not told mining stopped: %q", stop.StatusMessages)
+	}
+	if stop.PassProof != "sha256" {
+		t.Errorf("after Stop the visitor passed with proof %q, want sha256", stop.PassProof)
 	}
 	t.Logf("browser hash rate: %.1f H/s with %d workers, %d ms from agreeing to the first hash, %d ms to the last report", agree.HashRate, agree.Workers, agree.SetupMs, agree.MiningMs)
 
