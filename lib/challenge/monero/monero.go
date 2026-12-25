@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +35,7 @@ var (
 	ErrLowDifficulty    = errors.New("monero: the share is below the difficulty")
 	ErrForgedHash       = errors.New("monero: the hash does not match the work")
 	ErrWrongRule        = errors.New("monero: this challenge was issued for another part of the site")
+	ErrNoCheckedShare   = errors.New("monero: no mined share for this challenge passed the check")
 	errNoJob            = errors.New("monero: the pool has no current job")
 	errCacheNotReady    = errors.New("monero: the RandomX cache for this job is still being built")
 	errSlotsUsed        = errors.New("monero: no free nonce range in the pool's current template")
@@ -66,13 +66,6 @@ func init() {
 	chall.Register(config.MoneroAlgorithm, impl)
 }
 
-// Start opens the pool session for cfg before the first challenge, so that
-// the RandomX cache is built by the time visitors arrive. Issue and Validate
-// open it on first use otherwise.
-func Start(cfg *config.Monero) {
-	impl.pool(cfg)
-}
-
 // Impl owns every pool session, the nonce ranges and the RandomX verifier for
 // the process. Pool settings arrive with each request, so several Servers in
 // one process with the same pool share one session, and Servers with
@@ -86,6 +79,9 @@ type Impl struct {
 
 	mu    sync.Mutex
 	pools map[poolKey]*stratum.Client
+	// checking holds the challenges whose share is being checked. Each
+	// channel closes when its check ends.
+	checking map[string]chan struct{}
 }
 
 func newImpl(ctx context.Context, v *verifier) *Impl {
@@ -95,6 +91,7 @@ func newImpl(ctx context.Context, v *verifier) *Impl {
 		ranges:   newRanges(),
 		sha256:   &proofofwork.Impl{Algorithm: config.MoneroAlgorithm + "-sha256"},
 		pools:    map[poolKey]*stratum.Client{},
+		checking: map[string]chan struct{}{},
 	}
 }
 
@@ -240,11 +237,7 @@ func (i *Impl) Validate(r *http.Request, lg *slog.Logger, in *chall.ValidateInpu
 	case proofSHA256:
 		return i.validateSHA256(r, lg, in)
 	case proofShare:
-		share, err := parseShare(r)
-		if err != nil {
-			return chall.NewError("validate", "invalid response", err)
-		}
-		return i.validateShare(r, lg, in, share)
+		return i.validateShare(r.Context(), in)
 	default:
 		return chall.NewError("validate", "invalid response", fmt.Errorf("%w: proof must be %q or %q", chall.ErrInvalidFormat, proofShare, proofSHA256))
 	}
@@ -266,67 +259,19 @@ func (i *Impl) validateSHA256(r *http.Request, lg *slog.Logger, in *chall.Valida
 	})
 }
 
-func (i *Impl) validateShare(r *http.Request, lg *slog.Logger, in *chall.ValidateInput, share shareProof) error {
-	ctx := r.Context()
-	st := assignments(in.Store)
-
-	a, err := st.Get(ctx, in.Challenge.ID)
-	if errors.Is(err, store.ErrNotFound) {
-		return failed(ErrNoAssignment)
+// validateShare passes a challenge whose share CheckSharePath found valid,
+// without hashing again.
+func (i *Impl) validateShare(ctx context.Context, in *chall.ValidateInput) error {
+	checked, err := checkedShares(in.Store).Get(ctx, in.Challenge.ID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return failed(ErrNoCheckedShare)
+	case err != nil:
+		return chall.NewError("validate", "can't load the share check", err)
+	case checked.Result != resultSuccess:
+		return failed(ErrNoCheckedShare)
 	}
-	if err != nil {
-		return chall.NewError("validate", "can't load mining work", err)
-	}
-
-	// Each assignment gets one hash, so a forged share costs the server at
-	// most one RandomX computation per challenge.
-	if err := st.Delete(ctx, in.Challenge.ID); err != nil {
-		return chall.NewError("validate", "can't load mining work", err)
-	}
-
-	if share.nonce[2] != a.Blob[stratum.NonceOffset+2] || share.nonce[3] != a.Blob[stratum.NonceOffset+3] {
-		return failed(ErrWrongSlot)
-	}
-
-	// Checking the claimed hash first is free and turns away lazy forgeries
-	// before any RandomX work. The recomputed hash must then match it.
-	if !meetsDifficulty(share.hash, a.Difficulty) {
-		return failed(ErrLowDifficulty)
-	}
-
-	input := slices.Clone(a.Blob)
-	copy(input[stratum.NonceOffset:], share.nonce[:])
-
-	hashCtx, cancel := context.WithTimeout(ctx, verifyTimeout)
-	defer cancel()
-	got, err := i.verifier.hash(hashCtx, a.Seed, input)
-	if err != nil {
-		return unavailable(err)
-	}
-	if got != share.hash {
-		return failed(ErrForgedHash)
-	}
-
-	lg.DebugContext(ctx, "challenge took", "elapsedTime", share.elapsed)
-	chall.TimeTaken.WithLabelValues(config.MoneroAlgorithm).Observe(share.elapsed)
-
-	if meetsTarget(got, a.Target) {
-		// A stale job still lets the visitor in, the share just isn't sent.
-		err := i.pool(in.Monero).Submit(a.Seed, input, got)
-		lg.DebugContext(ctx, "share meets the pool target", "work", workID(a.Seed, a.Blob), "submitErr", err)
-	}
-
 	return nil
-}
-
-// unavailable reports a share that was not checked because the verifier failed
-// before hashing: too many shares waiting, no free slot in time, or the seed's
-// cache gone. PassChallenge answers 503 and leaves the challenge unspent, so the
-// page can pass it with the standard check.
-func unavailable(err error) error {
-	e := chall.NewError("validate", "the mined result can't be checked right now", fmt.Errorf("%w: %w", chall.ErrUnavailable, err))
-	e.StatusCode = http.StatusServiceUnavailable
-	return e
 }
 
 // failed rejects a share. PassChallenge shows the visitor the reason.

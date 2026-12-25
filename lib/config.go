@@ -151,10 +151,6 @@ func New(opts Options) (*Server, error) {
 		opts.ED25519PrivateKey = priv
 	}
 
-	if opts.Policy.Monero != nil {
-		monero.Start(opts.Policy.Monero)
-	}
-
 	anubis.BasePrefix = strings.TrimRight(opts.BasePrefix, "/")
 	anubis.PublicUrl = opts.PublicUrl
 
@@ -216,6 +212,9 @@ func New(opts Options) (*Server, error) {
 	}
 
 	registerWithPrefix(anubis.APIPrefix+"pass-challenge", internal.NoStoreCache(http.HandlerFunc(result.PassChallenge)), "GET")
+	if opts.Policy.Monero != nil {
+		registerWithPrefix(monero.CheckSharePath, internal.NoStoreCache(monero.Start(result.logger, opts.Policy.Monero, result.store)), http.MethodPost)
+	}
 	registerWithPrefix(anubis.APIPrefix+"check", internal.NoStoreCache(http.HandlerFunc(result.maybeReverseProxyHttpStatusOnly)), "")
 	registerWithPrefix("/", http.HandlerFunc(result.maybeReverseProxyOrPage), "")
 

@@ -111,9 +111,26 @@ func newVisitor(t *testing.T, site string) *visitor {
 	}}
 }
 
+// navigation is what a browser sends when it loads a page, plus header.
+func navigation(header http.Header) http.Header {
+	out := http.Header{"Accept": {"text/html,application/xhtml+xml"}, "Sec-Fetch-Mode": {"navigate"}}
+	for k, vs := range header {
+		out[k] = vs
+	}
+	return out
+}
+
+// fetchHeaders are what the page's fetch sends instead.
+var fetchHeaders = http.Header{"Accept": {"*/*"}, "Sec-Fetch-Mode": {"cors"}}
+
 func (v *visitor) get(path string, header http.Header) (*http.Response, string) {
 	v.t.Helper()
-	req, err := http.NewRequest(http.MethodGet, v.site+path, nil)
+	return v.do(http.MethodGet, path, "", header)
+}
+
+func (v *visitor) do(method, path, body string, header http.Header) (*http.Response, string) {
+	v.t.Helper()
+	req, err := http.NewRequest(method, v.site+path, strings.NewReader(body))
 	if err != nil {
 		v.t.Fatal(err)
 	}
@@ -122,16 +139,19 @@ func (v *visitor) get(path string, header http.Header) (*http.Response, string) 
 		req.Header = http.Header{}
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
+	if body != "" {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
 	resp, err := v.client.Do(req)
 	if err != nil {
 		v.t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	out, err := io.ReadAll(resp.Body)
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	return resp, string(body)
+	return resp, string(out)
 }
 
 // challengePage is what a visitor's browser reads from the monero page.
@@ -150,7 +170,7 @@ var jsonScriptRE = regexp.MustCompile(`(?s)<script[^>]*id="(anubis_challenge|anu
 
 func (v *visitor) challenge(path string, header http.Header) challengePage {
 	v.t.Helper()
-	_, body := v.get(path, header)
+	_, body := v.get(path, navigation(header))
 
 	var page challengePage
 	for _, m := range jsonScriptRE.FindAllStringSubmatch(body, -1) {
@@ -185,14 +205,40 @@ func (v *visitor) challenge(path string, header http.Header) challengePage {
 	return page
 }
 
-// share mines the page's work and returns pass-challenge parameters for it.
-func (v *visitor) share(page challengePage) url.Values {
+// mine mines the page's work and returns the share check's form for it.
+func (v *visitor) mine(page challengePage) url.Values {
 	v.t.Helper()
 	if page.Mining == nil {
 		v.t.Fatal("the page offered no mining work")
 	}
 	nonce, hash := monero.Mine(v.t, page.Mining.Blob, page.Mining.Seed, page.Mining.Difficulty)
-	return url.Values{"proof": {"share"}, "nonce": {nonce}, "hash": {hash}, "elapsedTime": {"1234"}}
+	return url.Values{"id": {page.ID}, "nonce": {nonce}, "hash": {hash}, "elapsedTime": {"1234"}}
+}
+
+// checkShare sends form to the share check, as the page's fetch does, and
+// returns the result it reports.
+func (v *visitor) checkShare(form url.Values) (*http.Response, string) {
+	v.t.Helper()
+	resp, body := v.do(http.MethodPost, monero.CheckSharePath, form.Encode(), fetchHeaders)
+	var got struct {
+		Result string `json:"result"`
+	}
+	if resp.StatusCode == http.StatusOK {
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			v.t.Fatalf("the share check answered %q: %v", body, err)
+		}
+	}
+	return resp, got.Result
+}
+
+// share does what an agreeing visitor's page does: it mines the page's work,
+// has the share checked, and returns pass-challenge parameters.
+func (v *visitor) share(page challengePage) url.Values {
+	v.t.Helper()
+	if resp, result := v.checkShare(v.mine(page)); result != "success" {
+		v.t.Fatalf("the share check answered %d %q", resp.StatusCode, result)
+	}
+	return url.Values{"proof": {"share"}}
 }
 
 // sha256 solves the page's standard check and returns pass-challenge
@@ -213,7 +259,7 @@ func (v *visitor) pass(page challengePage, redir string, proof url.Values) (*htt
 	for k, vs := range proof {
 		q[k] = vs
 	}
-	return v.get(anubis.APIPrefix+"pass-challenge?"+q.Encode(), nil)
+	return v.get(anubis.APIPrefix+"pass-challenge?"+q.Encode(), navigation(nil))
 }
 
 func hasAuthCookie(resp *http.Response) bool {

@@ -208,6 +208,40 @@ func (h *harness) validate(c *chall.Challenge, form map[string]string) error {
 	})
 }
 
+// check sends form to the share check for challenge c, as the page does.
+func (h *harness) check(c *chall.Challenge, form map[string]string) (result, error) {
+	h.t.Helper()
+	q := url.Values{}
+	for k, v := range form {
+		q.Set(k, v)
+	}
+	share, err := parseShare(httptest.NewRequest(http.MethodPost, "/?"+q.Encode(), nil))
+	if err != nil {
+		return "", err
+	}
+	return h.impl.checkShare(h.t.Context(), h.logger(), h.cfg, h.store, c.ID, share)
+}
+
+// passWithShare does what an agreeing visitor's page does with a share: it
+// checks the share, then passes the challenge with the result.
+func (h *harness) passWithShare(c *chall.Challenge, nonce, hash string) error {
+	h.t.Helper()
+	if res, err := h.check(c, shareForm(nonce, hash)); res != resultSuccess {
+		return fmt.Errorf("the share check found %q: %w", res, err)
+	}
+	return h.validate(c, passForm)
+}
+
+// passForm passes a challenge whose share was checked.
+var passForm = map[string]string{"proof": proofShare}
+
+func wantRejected(t *testing.T, res result, err, reason error) {
+	t.Helper()
+	if res != resultRejected || !errors.Is(err, reason) {
+		t.Fatalf("want the share rejected because %v, got %q: %v", reason, res, err)
+	}
+}
+
 func shareForm(nonce, hash string) map[string]string {
 	return map[string]string{"proof": proofShare, "nonce": nonce, "hash": hash, "elapsedTime": "1234"}
 }
@@ -261,7 +295,7 @@ func TestImpl(t *testing.T) {
 		got := h.issue()
 
 		nonce, hash := h.mine(got.data.Mining, true)
-		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		if err := h.passWithShare(got.challenge, nonce, hash); err != nil {
 			t.Fatal(err)
 		}
 		h.conn.ExpectSilence(t, 200*time.Millisecond)
@@ -272,7 +306,7 @@ func TestImpl(t *testing.T) {
 		got := h.issue()
 
 		nonce, hash := h.mine(got.data.Mining, true)
-		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		if err := h.passWithShare(got.challenge, nonce, hash); err != nil {
 			t.Fatal(err)
 		}
 		sub := h.conn.ExpectSubmit(t)
@@ -294,7 +328,7 @@ func TestImpl(t *testing.T) {
 		})
 
 		nonce, hash := h.mine(got.data.Mining, true)
-		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		if err := h.passWithShare(got.challenge, nonce, hash); err != nil {
 			t.Fatal(err)
 		}
 		h.conn.ExpectSilence(t, 200*time.Millisecond)
@@ -311,7 +345,7 @@ func TestImpl(t *testing.T) {
 		})
 
 		nonce, hash := h.mine(got.data.Mining, true)
-		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		if err := h.passWithShare(got.challenge, nonce, hash); err != nil {
 			t.Fatal(err)
 		}
 		if sub := h.conn.ExpectSubmit(t); sub.JobID != "2" || sub.Nonce != nonce {
@@ -337,21 +371,29 @@ func TestImpl(t *testing.T) {
 		})
 
 		nonce, hash := h.mine(got.data.Mining, true)
-		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		if err := h.passWithShare(got.challenge, nonce, hash); err != nil {
 			t.Fatal(err)
 		}
 		h.conn.ExpectSilence(t, 300*time.Millisecond)
 	})
 
-	t.Run("replayed share is rejected", func(t *testing.T) {
-		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.HardTarget))
+	// The page asks again when the reply to a check is lost. The answer is
+	// the stored result, with no second hash and no second share to the pool.
+	t.Run("asking again returns the stored result", func(t *testing.T) {
+		h := newHarness(t, impl, stratumtest.NewJob("1", 0xaa, stratumtest.EasyTarget))
 		got := h.issue()
 
 		nonce, hash := h.mine(got.data.Mining, true)
-		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		for range 2 {
+			if res, err := h.check(got.challenge, shareForm(nonce, hash)); res != resultSuccess {
+				t.Fatalf("got %q: %v", res, err)
+			}
+		}
+		h.conn.ExpectSubmit(t)
+		h.conn.ExpectSilence(t, 300*time.Millisecond)
+		if err := h.validate(got.challenge, passForm); err != nil {
 			t.Fatal(err)
 		}
-		wantFailed(t, h.validate(got.challenge, shareForm(nonce, hash)), ErrNoAssignment)
 	})
 
 	t.Run("share from another visitor's range is rejected", func(t *testing.T) {
@@ -362,7 +404,9 @@ func TestImpl(t *testing.T) {
 		}
 
 		nonce, hash := h.mine(first.data.Mining, true)
-		wantFailed(t, h.validate(second.challenge, shareForm(nonce, hash)), ErrWrongSlot)
+		res, err := h.check(second.challenge, shareForm(nonce, hash))
+		wantRejected(t, res, err, ErrWrongSlot)
+		wantFailed(t, h.validate(second.challenge, passForm), ErrNoCheckedShare)
 	})
 
 	t.Run("forged hash is rejected", func(t *testing.T) {
@@ -371,7 +415,9 @@ func TestImpl(t *testing.T) {
 
 		nonce, _ := h.mine(got.data.Mining, false)
 		forged := strings.Repeat("ab", 24) + strings.Repeat("00", 8) // meets any difficulty
-		wantFailed(t, h.validate(got.challenge, shareForm(nonce, forged)), ErrForgedHash)
+		res, err := h.check(got.challenge, shareForm(nonce, forged))
+		wantRejected(t, res, err, ErrForgedHash)
+		wantFailed(t, h.validate(got.challenge, passForm), ErrNoCheckedShare)
 	})
 
 	t.Run("hash below the difficulty is rejected", func(t *testing.T) {
@@ -379,7 +425,8 @@ func TestImpl(t *testing.T) {
 		got := h.issue()
 
 		nonce, hash := h.mine(got.data.Mining, false)
-		wantFailed(t, h.validate(got.challenge, shareForm(nonce, hash)), ErrLowDifficulty)
+		res, err := h.check(got.challenge, shareForm(nonce, hash))
+		wantRejected(t, res, err, ErrLowDifficulty)
 	})
 
 	t.Run("declining uses the standard check at the fallback difficulty", func(t *testing.T) {
@@ -424,7 +471,9 @@ func TestImpl(t *testing.T) {
 			t.Error("the page asks to mine without a pool")
 		}
 
-		wantFailed(t, h.validate(got.challenge, shareForm("00000000", strings.Repeat("00", 32))), ErrNoAssignment)
+		res, err := h.check(got.challenge, shareForm("00000000", strings.Repeat("00", 32)))
+		wantRejected(t, res, err, ErrNoAssignment)
+		wantFailed(t, h.validate(got.challenge, passForm), ErrNoCheckedShare)
 		if err := h.validate(got.challenge, solveSHA256(got.challenge, testSHA256Level)); err != nil {
 			t.Fatal(err)
 		}
@@ -485,18 +534,30 @@ func TestImpl(t *testing.T) {
 		for _, tt := range []struct {
 			name string
 			form map[string]string
+		}{
+			{"no proof kind", map[string]string{"nonce": "00000000"}},
+			{"unknown proof kind", map[string]string{"proof": "trust-me"}},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				if err := h.validate(got.challenge, tt.form); !errors.Is(err, chall.ErrInvalidFormat) {
+					t.Fatalf("want %v, got %v", chall.ErrInvalidFormat, err)
+				}
+			})
+		}
+
+		for _, tt := range []struct {
+			name string
+			form map[string]string
 			err  error
 		}{
-			{"no proof kind", map[string]string{"nonce": "00000000"}, chall.ErrInvalidFormat},
-			{"unknown proof kind", map[string]string{"proof": "trust-me"}, chall.ErrInvalidFormat},
 			{"short nonce", shareForm("000000", strings.Repeat("00", 32)), chall.ErrInvalidFormat},
 			{"nonce not hex", shareForm("0000000g", strings.Repeat("00", 32)), chall.ErrInvalidFormat},
 			{"short hash", shareForm("00000000", "00"), chall.ErrInvalidFormat},
-			{"missing hash", map[string]string{"proof": proofShare, "nonce": "00000000", "elapsedTime": "1"}, chall.ErrMissingField},
-			{"bad elapsed time", map[string]string{"proof": proofShare, "nonce": "00000000", "hash": strings.Repeat("00", 32), "elapsedTime": "NaN"}, chall.ErrInvalidFormat},
+			{"missing hash", map[string]string{"nonce": "00000000", "elapsedTime": "1"}, chall.ErrMissingField},
+			{"bad elapsed time", map[string]string{"nonce": "00000000", "hash": strings.Repeat("00", 32), "elapsedTime": "NaN"}, chall.ErrInvalidFormat},
 		} {
-			t.Run(tt.name, func(t *testing.T) {
-				if err := h.validate(got.challenge, tt.form); !errors.Is(err, tt.err) {
+			t.Run("share check: "+tt.name, func(t *testing.T) {
+				if _, err := h.check(got.challenge, tt.form); !errors.Is(err, tt.err) {
 					t.Fatalf("want %v, got %v", tt.err, err)
 				}
 			})
@@ -504,7 +565,7 @@ func TestImpl(t *testing.T) {
 
 		// None of those used up the visitor's work.
 		nonce, hash := h.mine(got.data.Mining, true)
-		if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+		if err := h.passWithShare(got.challenge, nonce, hash); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -616,10 +677,10 @@ func TestWorkIsNeverHandedOutTwice(t *testing.T) {
 			}
 
 			nonce, hash := h.mine(first.data.Mining, true)
-			if err := h.validate(first.challenge, shareForm(nonce, hash)); err != nil {
+			if err := h.passWithShare(first.challenge, nonce, hash); err != nil {
 				t.Fatal(err)
 			}
-			if err := site.validate(second.challenge, shareForm(nonce, hash)); err == nil {
+			if err := site.passWithShare(second.challenge, nonce, hash); err == nil {
 				t.Error("the first challenge's share passed the second challenge")
 			}
 		})
@@ -662,7 +723,7 @@ func TestPoolStringsStayOutOfLogs(t *testing.T) {
 
 	got := h.issue()
 	nonce, hash := h.mine(got.data.Mining, true)
-	if err := h.validate(got.challenge, shareForm(nonce, hash)); err != nil {
+	if err := h.passWithShare(got.challenge, nonce, hash); err != nil {
 		t.Fatal(err)
 	}
 	if sub := h.conn.ExpectSubmit(t); sub.JobID != wallet+"."+password {
