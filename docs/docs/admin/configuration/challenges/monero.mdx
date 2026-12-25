@@ -14,14 +14,21 @@ The challenge page explains, in plain words, that:
 
 - their browser can mine Monero, a cryptocurrency, instead of doing the standard check;
 - the money goes to the owner of the site, not to them;
-- mining uses their processor and battery, needs about 256 MB of memory, and how long it usually takes;
+- mining uses their processor and battery and needs about 256 MB of memory;
+- how long it takes on a fast desktop computer, and that slower devices, such as phones, can take much longer;
 - they can use the standard check instead and get the same access.
 
 Two buttons follow, the same size and style: **Mine Monero** and **Use the standard check**. Neither is selected for them. Both are ordinary buttons that work with a keyboard and a screen reader.
 
 Nothing related to RandomX is downloaded or run before the visitor presses **Mine Monero**. Mining stops when the check passes, when the visitor presses **Stop mining**, or when they leave the page. Nothing keeps running on your site after the check. A visitor who stops mining, runs out of memory, or whose browser can't run the miner falls back to the standard check, with a message that says so.
 
+A visitor who mined still gets in when Anubis can't check the result, for example because too many shares are waiting. The page stays open, says so, and runs the standard check on the same challenge.
+
 There is no setting that skips the question. Every visitor who is offered mining is asked first.
+
+### Pages in a frame never offer mining
+
+Another site could embed your challenge page in a frame, hide the explanation, and trick visitors into pressing **Mine Monero**. So a challenge page that loads in a frame always runs the standard check instead. Anubis does not issue mining work when the browser's `Sec-Fetch-Dest` header says the page loads into a frame. The page also checks for a frame itself, for browsers that don't send the header. Legitimate embeds keep working, with the standard check.
 
 ## Configuration
 
@@ -38,7 +45,8 @@ monero:
   # Optional. Many pools use this as a worker name. Defaults to "x".
   password: anubis
   # Optional. Difficulty of the SHA-256 check for visitors who decline,
-  # and for everyone while the pool is unavailable. Defaults to 4.
+  # and for everyone while the pool is unavailable. From 1 to 6. Defaults
+  # to the difficulty set with the --difficulty flag.
   fallbackDifficulty: 4
 
 bots:
@@ -55,7 +63,8 @@ Anubis refuses to start when:
 - a rule uses `algorithm: monero` and there is no `monero` block;
 - `pool` is not `host:port`;
 - `wallet` is not a valid Monero mainnet address. Anubis checks the address's encoding, network and checksum, so a typo is caught at startup. It cannot check that you hold the keys;
-- a `monero` rule has a difficulty above 12, or `fallbackDifficulty` is outside 0 to 64.
+- a `monero` rule has a difficulty above 12;
+- `fallbackDifficulty` is outside 1 to 6. When you leave it out, the `--difficulty` flag must be from 1 to 6 instead. Difficulty 0 needs no work, and above 6 the standard check takes long enough that declining to mine is no longer a fair choice.
 
 ### Difficulty
 
@@ -73,6 +82,8 @@ RandomX is slow in a browser, so keep the difficulty low. Average time to pass, 
 The consent page tells visitors the one-worker time, rounded up to five seconds, because that is the slow case.
 
 `fallbackDifficulty` uses the `fast` scale.
+
+A proof only counts for the rule that issued its challenge.
 
 ## Headers and Content-Security-Policy
 
@@ -94,7 +105,7 @@ worker-src  'self' blob:;
 ```
 
 - The miner compiles WebAssembly at runtime, which needs `'wasm-unsafe-eval'`.
-- The page fetches the miner once (`connect-src 'self'`) and starts its workers from a `blob:` URL. For this method `blob:` in `worker-src` is required, not optional: a worker started from a `blob:` URL inherits the page's cross-origin isolation, and browsers refuse a worker loaded from its own URL under the page's `Cross-Origin-Embedder-Policy`.
+- The page fetches the miner once and sends the mined result with `fetch` (`connect-src 'self'`). It starts its workers from a `blob:` URL. For this method `blob:` in `worker-src` is required, not optional: a worker started from a `blob:` URL inherits the page's cross-origin isolation, and browsers refuse a worker loaded from its own URL under the page's `Cross-Origin-Embedder-Policy`.
 - Blob workers inherit the challenge page's policy, so these sources go on the page's policy.
 
 Without them the miner can't start, and visitors who agree fall back to the standard check with a message that says so.
@@ -103,9 +114,11 @@ Without them the miner can't start, and visitors who agree fall back to the stan
 
 On the server:
 
-- One RandomX cache of 256 MiB per seed hash. Anubis keeps the current seed and the previous one at most, so up to 512 MiB, plus a 2 MiB scratchpad for each verification VM, at most four per cache. The Monero seed hash changes every 2,048 blocks, about every three days.
+- One RandomX cache of 256 MiB per seed hash. Anubis keeps the caches of two seeds at most, so up to 512 MiB, plus a 2 MiB scratchpad for each verification VM, at most four per cache. The Monero seed hash changes every 2,048 blocks, about every three days.
 - Caches are built in the background when the pool sends a job with a new seed. Building one took 1.2 seconds of CPU on a Ryzen 9 3900X. Until it is ready, visitors get the standard check.
-- Each share costs one RandomX hash in light mode: 20 ms on the same machine (`BenchmarkVerifierHash` in `lib/challenge/monero`). At most four verifications run at once (fewer on machines with fewer cores), so one instance checks at most about 200 shares a second; a busier site waits for a free slot, up to ten seconds. Each challenge gets one attempt, so forged shares cost at most one hash per challenge issued.
+- Anubis builds one cache at a time, and frees the least recently used one before it starts the next, so the 512 MiB limit holds whatever the pool sends. When seeds change faster than caches build, only the newest seed is built. After each build, Anubis waits nine times as long as the build took before it starts another one, so a pool that keeps changing seeds gets at most a tenth of one core.
+- Each share costs one RandomX hash in light mode: 20 ms on the same machine (`BenchmarkVerifierHash` in `lib/challenge/monero`). At most four verifications run at once, fewer on machines with fewer cores, so one instance checks at most about 200 shares a second. Up to eight shares per verification slot wait for a free slot, for up to ten seconds. Anubis turns away any further share at once. The visitor's page then runs the standard check without reloading.
+- Each challenge gets one attempt at a RandomX hash, so forged shares cost at most one hash per challenge issued.
 
 In the browser:
 
@@ -120,6 +133,13 @@ Your site never depends on the pool. When Anubis can't reach the pool, has no jo
 A share that meets the pool's target is sent to the pool only if its job is still the current one. A visitor whose job went stale still gets in. The share just isn't sent.
 
 If you run several Anubis instances against one shared store, each keeps its own pool session. An instance only sends shares for its own current job, so a share for work that another instance handed out is usually not sent. The visitor gets in either way.
+
+## Limits to know about
+
+- **Nicehash-style pools.** Some pools reserve the top byte of the nonce. With those pools, Anubis can hand out only 256 nonce ranges per job, so only 256 visitors per job are offered mining. Everyone after that gets the standard check until the pool sends a new job. Other pools allow 65,536 per job.
+- **The memory store fills twice as fast.** The `memory` store keeps the 10,000 most recently written records. A page that offers mining writes two records, the challenge and the mining work. When every page offers mining, the store holds about 5,000 live challenges instead of 10,000. A visitor whose challenge was dropped gets an error and has to load the page again.
+- **Several instances on one shared store.** Anubis reads a challenge's mining work and then deletes it, and those are two separate store operations. Two instances that get the same share at the same moment can both accept it and both compute its hash. The same applies to the SHA-256 check, whose single use relies on the same read-then-write pattern.
+- **The pool connection without TLS.** Without `tls: true`, your wallet address and pool password reach the pool in clear text, and anyone on the network path can read them. Anubis never writes either of them to its logs, even when the pool repeats them in an error message.
 
 ## Metrics
 
